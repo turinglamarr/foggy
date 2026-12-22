@@ -46,7 +46,10 @@ describe("Checkpoint Persistence Integration", () => {
     expect(result1.a2uiPayload).not.toBeNull();
 
     const state = await graph.getState({
-      configurable: { thread_id: threadId },
+      configurable: {
+        thread_id: threadId,
+        session_project_id: "proj_001",
+      },
     });
 
     expect(state.values.threadId).toBe(threadId);
@@ -90,10 +93,10 @@ describe("Checkpoint Persistence Integration", () => {
     await graph.invoke(state2, { configurable: { thread_id: "thread_b" } });
 
     const retrievedA = await graph.getState({
-      configurable: { thread_id: "thread_a" },
+      configurable: { thread_id: "thread_a", session_project_id: "proj_001" },
     });
     const retrievedB = await graph.getState({
-      configurable: { thread_id: "thread_b" },
+      configurable: { thread_id: "thread_b", session_project_id: "proj_002" },
     });
 
     expect(retrievedA.values.projectId).toBe("proj_001");
@@ -130,7 +133,10 @@ describe("Checkpoint Persistence Integration", () => {
     });
 
     const state = await graph.getState({
-      configurable: { thread_id: threadId },
+      configurable: {
+        thread_id: threadId,
+        session_project_id: "proj_001",
+      },
     });
 
     expect(state.values.trace.length).toBeGreaterThan(0);
@@ -165,7 +171,10 @@ describe("Checkpoint Persistence Integration", () => {
     });
 
     const state = await graph.getState({
-      configurable: { thread_id: threadId },
+      configurable: {
+        thread_id: threadId,
+        session_project_id: "proj_001",
+      },
     });
 
     expect(state.values.anomalies).toEqual(result.anomalies);

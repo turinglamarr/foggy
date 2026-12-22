@@ -32,6 +32,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify lockfile integrity
+        run: node scripts/check-lockfile-integrity.mjs
+
       - name: Security audit
         run: npm audit --omit=dev --audit-level=high
 

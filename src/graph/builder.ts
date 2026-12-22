@@ -1,4 +1,4 @@
-import { StateGraph, END } from "@langchain/langgraph";
+import { StateGraph, END, GraphRecursionError } from "@langchain/langgraph";
 import { MemorySaver } from "@langchain/langgraph";
 import type { BaseCheckpointSaver } from "@langchain/langgraph-checkpoint";
 import { InvestigationState, type InvestigationStateType } from "../types/state.js";
@@ -19,7 +19,7 @@ import {
   formatA2uiCardsNode,
 } from "../nodes/index.js";
 import { validateThreadId, buildCheckpointKey } from "../security/index.js";
-import { MAX_STEPS } from "../config.js";
+import { GRAPH_RECURSION_LIMIT } from "../config.js";
 
 export interface GraphBuilderOptions {
   readonly llmClient: LlmClient;
@@ -47,8 +47,9 @@ export const validateInvokeOptions = (options: InvokeOptions): void => {
 export const buildCheckpointConfig = (options: InvokeOptions) => ({
   configurable: {
     thread_id: buildCheckpointKey(options.sessionProjectId, options.threadId),
+    session_project_id: options.sessionProjectId,
   },
-  recursionLimit: MAX_STEPS + 1,
+  recursionLimit: GRAPH_RECURSION_LIMIT,
 });
 
 interface InvokeConfig {
@@ -69,21 +70,22 @@ interface CompiledGraphLike {
   readonly getState: (config: InvokeConfig) => Promise<{
     readonly values: InvestigationStateType;
   }>;
-  readonly stream: CompiledGraphLikeStream;
 }
-
-type CompiledGraphLikeStream = (
-  input: Partial<InvestigationStateType>,
-  config?: InvokeConfig
-) => unknown;
 
 interface WrappedGraph {
   readonly invoke: (
     input: Partial<InvestigationStateType>,
     config?: InvokeConfig
   ) => Promise<InvestigationStateType>;
-  readonly getState: CompiledGraphLike["getState"];
-  readonly stream: CompiledGraphLike["stream"];
+  readonly getState: (
+    config: InvokeConfig
+  ) => Promise<{
+    readonly values: InvestigationStateType;
+  }>;
+  readonly stream: (
+    input: Partial<InvestigationStateType>,
+    config?: InvokeConfig
+  ) => AsyncIterable<InvestigationStateType>;
 }
 
 const readSessionProjectId = (
@@ -99,74 +101,149 @@ const readSessionProjectId = (
   return typeof fromConfig === "string" ? fromConfig : "";
 };
 
+const requireSessionProjectId = (sessionProjectId: string): string => {
+  if (sessionProjectId.trim().length === 0) {
+    throw new Error("Session project ID cannot be empty");
+  }
+  return sessionProjectId;
+};
+
+const requireValidThreadId = (rawThreadId: string): string => {
+  const threadValidation = validateThreadId(rawThreadId);
+  if (!threadValidation.valid) {
+    throw new Error(`Invalid thread ID: ${threadValidation.error}`);
+  }
+  return rawThreadId;
+};
+
 const scopeThreadId = (
   rawThreadId: string,
   sessionProjectId: string,
   hasCheckpointer: boolean
 ): string => {
-  const threadValidation = validateThreadId(rawThreadId);
-  if (!threadValidation.valid) {
-    throw new Error(`Invalid thread ID: ${threadValidation.error}`);
-  }
-
+  const validThreadId = requireValidThreadId(rawThreadId);
   if (!hasCheckpointer) {
-    return rawThreadId;
+    return validThreadId;
   }
 
-  if (sessionProjectId.trim().length === 0) {
-    throw new Error("Session project ID cannot be empty");
-  }
+  return buildCheckpointKey(
+    requireSessionProjectId(sessionProjectId),
+    validThreadId
+  );
+};
 
-  return buildCheckpointKey(sessionProjectId, rawThreadId);
+const resolveRecursionLimit = (requested: number | undefined): number =>
+  requested === undefined
+    ? GRAPH_RECURSION_LIMIT
+    : Math.max(GRAPH_RECURSION_LIMIT, requested);
+
+const omitStreamMode = (config: InvokeConfig | undefined): InvokeConfig =>
+  config === undefined
+    ? {}
+    : Object.fromEntries(
+        Object.entries(config).filter(([key]) => key !== "streamMode")
+      );
+
+const buildScopedConfig = (
+  input: Partial<InvestigationStateType> | undefined,
+  config: InvokeConfig | undefined,
+  hasCheckpointer: boolean
+): InvokeConfig => {
+  const invokeConfig = omitStreamMode(config);
+  const rawThreadId =
+    invokeConfig.configurable?.thread_id ?? input?.threadId ?? "";
+  const sessionProjectId = requireSessionProjectId(
+    readSessionProjectId(input, invokeConfig)
+  );
+  const scopedThreadId = scopeThreadId(
+    rawThreadId,
+    sessionProjectId,
+    hasCheckpointer
+  );
+
+  return {
+    ...invokeConfig,
+    configurable: {
+      ...invokeConfig.configurable,
+      thread_id: scopedThreadId,
+      session_project_id: sessionProjectId,
+    },
+    recursionLimit: resolveRecursionLimit(invokeConfig.recursionLimit),
+  };
+};
+
+const isRecursionError = (error: unknown): boolean =>
+  error instanceof GraphRecursionError ||
+  (error instanceof Error && error.name === "GraphRecursionError");
+
+const buildFailClosedState = (
+  input: Partial<InvestigationStateType>
+): InvestigationStateType => {
+  const blockedState: InvestigationStateType = {
+    threadId: input.threadId ?? "unknown_thread",
+    projectId: input.projectId ?? input.sessionProjectId ?? "unknown_project",
+    sessionProjectId: input.sessionProjectId ?? "",
+    ownerProjectId: input.sessionProjectId ?? "",
+    query: input.query ?? "",
+    timeWindow: input.timeWindow ?? { fromDate: "", toDate: "" },
+    intent: input.intent ?? { metrics: [] },
+    rollups: [],
+    anomalies: [],
+    retrievedDocs: [],
+    diagnosis: null,
+    a2uiPayload: null,
+    stepCount: input.stepCount ?? 0,
+    retryCount: {},
+    synthesisAttempts: input.synthesisAttempts ?? 0,
+    validationFeedback: "Graph recursion limit exceeded",
+    guardrailStatus: "blocked",
+    guardrailViolations: ["Graph recursion limit exceeded"],
+    degraded: false,
+    degradedReason: null,
+    trace: [],
+  };
+
+  const formatted = formatA2uiCardsNode(blockedState);
+  return {
+    ...blockedState,
+    a2uiPayload: formatted.a2uiPayload ?? null,
+  };
 };
 
 const wrapGraphWithTenantScoping = (
   compiledGraph: CompiledGraphLike,
   hasCheckpointer: boolean
 ): WrappedGraph => {
-  const threadSessions = new Map<string, string>();
-
   const wrappedInvoke = async (
     input: Partial<InvestigationStateType>,
     config?: InvokeConfig
   ): Promise<InvestigationStateType> => {
-    const rawThreadId = config?.configurable?.thread_id ?? input.threadId ?? "";
-    const sessionProjectId = readSessionProjectId(input, config);
-    const scopedThreadId = scopeThreadId(
-      rawThreadId,
-      sessionProjectId,
-      hasCheckpointer
-    );
+    const scopedConfig = buildScopedConfig(input, config, hasCheckpointer);
 
-    if (hasCheckpointer) {
-      threadSessions.set(rawThreadId, sessionProjectId);
+    try {
+      return (await compiledGraph.invoke(
+        input,
+        scopedConfig
+      )) as InvestigationStateType;
+    } catch (error) {
+      if (isRecursionError(error)) {
+        return buildFailClosedState(input);
+      }
+      throw error;
     }
-
-    const scopedConfig: InvokeConfig = {
-      ...config,
-      configurable: {
-        ...config?.configurable,
-        thread_id: scopedThreadId,
-      },
-      recursionLimit: config?.recursionLimit ?? MAX_STEPS + 1,
-    };
-
-    return compiledGraph.invoke(
-      input,
-      scopedConfig
-    ) as Promise<InvestigationStateType>;
   };
 
-  const wrappedGetState: CompiledGraphLike["getState"] = ((
+  const wrappedGetState = async (
     config: InvokeConfig
-  ) => {
-    const rawThreadId = config.configurable?.thread_id ?? "";
-    const sessionProjectId =
-      readSessionProjectId(undefined, config) ||
-      threadSessions.get(rawThreadId) ||
-      "";
+  ): Promise<{ readonly values: InvestigationStateType }> => {
+    const rawThreadId = requireValidThreadId(config.configurable?.thread_id ?? "");
+    const sessionProjectId = requireSessionProjectId(
+      typeof config.configurable?.session_project_id === "string"
+        ? config.configurable.session_project_id
+        : ""
+    );
     const scopedThreadId = hasCheckpointer
-      ? scopeThreadId(rawThreadId, sessionProjectId, true)
+      ? buildCheckpointKey(sessionProjectId, rawThreadId)
       : rawThreadId;
 
     return compiledGraph.getState({
@@ -174,14 +251,29 @@ const wrapGraphWithTenantScoping = (
       configurable: {
         ...config.configurable,
         thread_id: scopedThreadId,
+        session_project_id: sessionProjectId,
       },
     });
-  }) as CompiledGraphLike["getState"];
+  };
+
+  const wrappedStream = (
+    input: Partial<InvestigationStateType>,
+    config?: InvokeConfig
+  ): AsyncIterable<InvestigationStateType> => {
+    buildScopedConfig(input, config, hasCheckpointer);
+
+    return {
+      async *[Symbol.asyncIterator]() {
+        const finalState = await wrappedInvoke(input, config);
+        yield finalState;
+      },
+    };
+  };
 
   return {
     invoke: wrappedInvoke,
     getState: wrappedGetState,
-    stream: (input, config) => compiledGraph.stream(input, config),
+    stream: wrappedStream,
   };
 };
 

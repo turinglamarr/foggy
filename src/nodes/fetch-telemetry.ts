@@ -5,6 +5,7 @@ import type { RollupRecord } from "../types/telemetry.js";
 import type { TraceEvent } from "../types/diagnosis.js";
 import { createTraceEvent, generateTraceId } from "../trace/index.js";
 import { MAX_STEPS, MAX_RETRY_ATTEMPTS, MAX_TELEMETRY_RETRIES } from "../config.js";
+import { redactSecrets } from "../security/index.js";
 
 const NODE_NAME = "fetch_telemetry";
 
@@ -23,7 +24,7 @@ const isRetryableError = (error: unknown): boolean =>
   error instanceof TelemetryFetchError && error.isRetryable;
 
 const errorMessageOf = (error: unknown): string =>
-  error instanceof Error ? error.message : "Unknown error";
+  redactSecrets(error instanceof Error ? error.message : "Unknown error").slice(0, 200);
 
 const fetchWithRetries = async (
   telemetryClient: TelemetryClient,

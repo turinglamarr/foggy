@@ -119,7 +119,9 @@ export const createSynthesizeDiagnosisNode = (
           {
             promptTokens: response.promptTokens,
             completionTokens: response.completionTokens,
-            error: `Invalid diagnosis format: ${validated.error.message}`,
+            error: redactSecrets(
+              `Invalid diagnosis format: ${validated.error.message}`
+            ).slice(0, 200),
           }
         );
 
@@ -162,7 +164,7 @@ export const createSynthesizeDiagnosisNode = (
         "synthesize_diagnosis",
         Date.now() - startTime,
         "error",
-        { error: errorMessage.slice(0, 200) }
+        { error: redactSecrets(errorMessage).slice(0, 200) }
       );
 
       return {

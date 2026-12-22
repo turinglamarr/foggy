@@ -5,6 +5,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const MAX_STEPS = 8;
 
+export const GRAPH_RECURSION_LIMIT = 12;
+
 export const MAX_RETRY_ATTEMPTS = 3;
 
 export const MAX_TELEMETRY_RETRIES = 2;

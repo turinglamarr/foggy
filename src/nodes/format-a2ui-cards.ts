@@ -175,12 +175,14 @@ const buildErrorCard = (
   },
   highlightsCard: {
     type: "highlights",
-    rows: state.guardrailViolations.slice(0, 3).map((v, i) => ({
-      id: `error_${i}`,
-      label: v.slice(0, 100),
-      severity: "critical" as const,
-      deltaPercent: 0,
-    })),
+    rows: [
+      {
+        id: "error_0",
+        label: "Request blocked by guardrail",
+        severity: "critical" as const,
+        deltaPercent: 0,
+      },
+    ],
   },
   aiHelperCard: {
     type: "ai-helper",
@@ -190,10 +192,7 @@ const buildErrorCard = (
       { label: "Process", value: 0, percent: 0 },
       { label: "Complete", value: 0, percent: 0 },
     ],
-    diagnosisSummary:
-      state.guardrailViolations.length > 0
-        ? `Request blocked: ${state.guardrailViolations[0]?.slice(0, 200) ?? "Unknown violation"}`
-        : "An error occurred during investigation",
+    diagnosisSummary: "Request blocked by guardrail",
     citations: [],
     tryAskingPills: [
       { id: "pill_retry", text: "Try a different query" },

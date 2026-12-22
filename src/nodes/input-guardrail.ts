@@ -93,10 +93,15 @@ export const inputGuardrailNode = (
     result.passed ? undefined : { error: result.violations.join("; ") }
   );
 
+  const stampedOwnerProjectId =
+    state.ownerProjectId === "" && state.sessionProjectId.trim().length > 0
+      ? state.sessionProjectId
+      : state.ownerProjectId;
+
   if (result.passed) {
     return {
       query: result.redactedQuery,
-      ownerProjectId: state.sessionProjectId,
+      ownerProjectId: stampedOwnerProjectId,
       guardrailStatus: "pending",
       guardrailViolations: [],
       stepCount: 1,
@@ -106,6 +111,7 @@ export const inputGuardrailNode = (
 
   return {
     query: result.redactedQuery,
+    ownerProjectId: stampedOwnerProjectId,
     guardrailStatus: "blocked",
     guardrailViolations: result.violations,
     diagnosis: null,

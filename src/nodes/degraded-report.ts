@@ -1,16 +1,15 @@
 import type { InvestigationStateType } from "../types/state.js";
 import { createTraceEvent, generateTraceId } from "../trace/index.js";
+import { redactSecrets } from "../security/index.js";
 
 const sanitizeDegradedReason = (reason: string | null): string => {
   if (reason === null) {
     return "Service temporarily unavailable";
   }
 
-  const sanitized = reason
+  const sanitized = redactSecrets(reason)
     .replace(/https?:\/\/[^\s]+/gi, "[URL]")
     .replace(/\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g, "[IP]")
-    .replace(/Bearer\s+[a-zA-Z0-9._-]+/gi, "[TOKEN]")
-    .replace(/fk_[a-zA-Z0-9_-]+/gi, "[KEY]")
     .slice(0, 200);
 
   return sanitized.length > 0 ? sanitized : "Service temporarily unavailable";
@@ -45,6 +44,7 @@ export const degradedReportNode = (
 
   return {
     diagnosis: degradedDiagnosis,
+    degradedReason: safeReason,
     guardrailStatus: "passed",
     stepCount: 1,
     trace: [traceEvent],
