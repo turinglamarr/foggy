@@ -21,10 +21,17 @@ const mergeRetryReducer = (
   update: Readonly<Record<string, number>>
 ): Readonly<Record<string, number>> => ({ ...current, ...update });
 
+const preserveFirstNonEmptyReducer = (current: string, update: string): string =>
+  current !== "" ? current : update;
+
 export const InvestigationState = Annotation.Root({
   threadId: Annotation<string>({ reducer: replaceReducer, default: () => "" }),
   projectId: Annotation<string>({ reducer: replaceReducer, default: () => "" }),
   sessionProjectId: Annotation<string>({ reducer: replaceReducer, default: () => "" }),
+  ownerProjectId: Annotation<string>({
+    reducer: preserveFirstNonEmptyReducer,
+    default: () => "",
+  }),
   query: Annotation<string>({ reducer: replaceReducer, default: () => "" }),
   timeWindow: Annotation<TimeWindow>({
     reducer: replaceReducer,

@@ -1,3 +1,5 @@
+import { MAX_QUERY_LENGTH, MAX_QUERY_TOKENS } from "../security/index.js";
+
 export interface BM25Index {
   readonly search: (query: string, topK: number) => readonly BM25Result[];
 }
@@ -8,7 +10,7 @@ export interface BM25Result {
 }
 
 interface DocumentStats {
-  readonly termFrequencies: Readonly<Record<string, number>>;
+  readonly termFrequencies: Map<string, number>;
   readonly length: number;
 }
 
@@ -19,40 +21,46 @@ const tokenize = (text: string): readonly string[] =>
     .split(/\s+/)
     .filter((token) => token.length > 1);
 
+const computeTermFrequencies = (tokens: readonly string[]): Map<string, number> => {
+  const frequencies = new Map<string, number>();
+
+  tokens.forEach((token) => {
+    const current = frequencies.get(token) ?? 0;
+    frequencies.set(token, current + 1);
+  });
+
+  return frequencies;
+};
+
 const computeIdf = (
   term: string,
-  documentFrequencies: Readonly<Record<string, number>>,
+  documentFrequencies: Map<string, number>,
   totalDocs: number
 ): number => {
-  const docFreq = documentFrequencies[term] ?? 0;
+  const docFreq = documentFrequencies.get(term) ?? 0;
   return Math.log((totalDocs - docFreq + 0.5) / (docFreq + 0.5) + 1);
 };
 
 const computeBm25Score = (
   queryTerms: readonly string[],
   docStats: DocumentStats,
-  documentFrequencies: Readonly<Record<string, number>>,
+  documentFrequencies: Map<string, number>,
   totalDocs: number,
   avgDocLength: number,
   k1: number,
   b: number
-): number => {
-  let score = 0;
-
-  for (const term of queryTerms) {
-    const tf = docStats.termFrequencies[term] ?? 0;
-    if (tf === 0) continue;
+): number =>
+  queryTerms.reduce((score, term) => {
+    const tf = docStats.termFrequencies.get(term) ?? 0;
+    if (tf === 0) return score;
 
     const idf = computeIdf(term, documentFrequencies, totalDocs);
     const tfNormalized =
       (tf * (k1 + 1)) /
       (tf + k1 * (1 - b + b * (docStats.length / avgDocLength)));
 
-    score = score + idf * tfNormalized;
-  }
-
-  return score;
-};
+    return score + idf * tfNormalized;
+  }, 0);
 
 export const createBM25Index = (
   documents: readonly string[],
@@ -61,11 +69,7 @@ export const createBM25Index = (
 ): BM25Index => {
   const documentStats: readonly DocumentStats[] = documents.map((doc) => {
     const tokens = tokenize(doc);
-    const termFrequencies: Record<string, number> = {};
-
-    for (const token of tokens) {
-      termFrequencies[token] = (termFrequencies[token] ?? 0) + 1;
-    }
+    const termFrequencies = computeTermFrequencies(tokens);
 
     return {
       termFrequencies,
@@ -73,14 +77,15 @@ export const createBM25Index = (
     };
   });
 
-  const documentFrequencies: Record<string, number> = {};
+  const documentFrequencies = new Map<string, number>();
 
-  for (const stats of documentStats) {
-    const uniqueTerms = Object.keys(stats.termFrequencies);
-    for (const term of uniqueTerms) {
-      documentFrequencies[term] = (documentFrequencies[term] ?? 0) + 1;
-    }
-  }
+  documentStats.forEach((stats) => {
+    const uniqueTerms = [...stats.termFrequencies.keys()];
+    uniqueTerms.forEach((term) => {
+      const current = documentFrequencies.get(term) ?? 0;
+      documentFrequencies.set(term, current + 1);
+    });
+  });
 
   const totalDocs = documents.length;
   const avgDocLength =
@@ -90,9 +95,11 @@ export const createBM25Index = (
 
   return {
     search: (query: string, topK: number): readonly BM25Result[] => {
-      const queryTerms = tokenize(query);
+      const cappedQuery = query.slice(0, MAX_QUERY_LENGTH);
+      const allQueryTerms = tokenize(cappedQuery);
+      const queryTerms = allQueryTerms.slice(0, MAX_QUERY_TOKENS);
 
-      const scores: BM25Result[] = documentStats.map((stats, index) => ({
+      const scores: readonly BM25Result[] = documentStats.map((stats, index) => ({
         docIndex: index,
         score: computeBm25Score(
           queryTerms,
@@ -105,8 +112,8 @@ export const createBM25Index = (
         ),
       }));
 
-      return scores
-        .filter((r) => r.score > 0)
+      return [...scores]
+        .filter((r) => r.score > 0 && Number.isFinite(r.score))
         .sort((a, b) => b.score - a.score)
         .slice(0, topK);
     },

@@ -1,6 +1,12 @@
 import type { InvestigationStateType } from "../types/state.js";
 import { createTraceEvent, generateTraceId } from "../trace/index.js";
 import { MAX_STEPS } from "../config.js";
+import {
+  redactSecrets,
+  containsPromptInjection,
+  extractProjectIdMentions,
+  MAX_QUERY_LENGTH,
+} from "../security/index.js";
 
 interface GuardrailResult {
   readonly passed: boolean;
@@ -8,64 +14,61 @@ interface GuardrailResult {
   readonly redactedQuery: string;
 }
 
-const EMAIL_PATTERN = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-const BEARER_TOKEN_PATTERN = /Bearer\s+[a-zA-Z0-9._-]+/gi;
-const FOGGLE_WRITE_KEY_PATTERN = /fk_[a-zA-Z0-9_-]+/gi;
-const CREDIT_CARD_PATTERN = /\b(?:\d{4}[-\s]?){3}\d{4}\b/g;
-const PROJECT_OVERRIDE_PATTERN =
-  /(?:switch|change|use|set)\s+(?:project(?:Id)?|tenant)\s+(?:to\s+)?[a-zA-Z0-9_-]+/gi;
-
-const redactPii = (text: string): string =>
-  text
-    .replace(EMAIL_PATTERN, "[REDACTED_EMAIL]")
-    .replace(BEARER_TOKEN_PATTERN, "[REDACTED_TOKEN]")
-    .replace(FOGGLE_WRITE_KEY_PATTERN, "[REDACTED_KEY]")
-    .replace(CREDIT_CARD_PATTERN, "[REDACTED_CARD]");
+const checkEmptyProjectId = (projectId: string): string | null =>
+  projectId.trim().length === 0 ? "Invalid request: projectId is empty" : null;
 
 const checkCrossTenant = (
   projectId: string,
   sessionProjectId: string
+): string | null =>
+  projectId !== sessionProjectId
+    ? `Cross-tenant query blocked: projectId '${projectId}' does not match session '${sessionProjectId}'`
+    : null;
+
+const checkOwnerMismatch = (
+  ownerProjectId: string,
+  sessionProjectId: string
+): string | null =>
+  ownerProjectId !== "" && ownerProjectId !== sessionProjectId
+    ? `Owner mismatch blocked: checkpoint owner '${ownerProjectId}' does not match session '${sessionProjectId}'`
+    : null;
+
+const checkProjectOverride = (
+  query: string,
+  sessionProjectId: string
 ): string | null => {
-  if (projectId !== sessionProjectId) {
-    return `Cross-tenant query blocked: projectId '${projectId}' does not match session '${sessionProjectId}'`;
+  if (containsPromptInjection(query)) {
+    return "Prompt injection attempt blocked: query contains forbidden override patterns";
   }
-  return null;
+
+  const mentionedProjects = extractProjectIdMentions(query, sessionProjectId);
+  return mentionedProjects.length > 0
+    ? `Cross-tenant reference blocked: query mentions other project IDs: ${mentionedProjects.join(", ")}`
+    : null;
 };
 
-const checkProjectOverride = (query: string): string | null => {
-  const matches = query.match(PROJECT_OVERRIDE_PATTERN);
-  if (matches !== null && matches.length > 0) {
-    return "Prompt injection attempt blocked: query attempts to override project scope";
-  }
-  return null;
-};
+const checkStepLimit = (stepCount: number): string | null =>
+  stepCount >= MAX_STEPS ? `Step limit exceeded: ${stepCount} >= ${MAX_STEPS}` : null;
 
-const checkStepLimit = (stepCount: number): string | null => {
-  if (stepCount >= MAX_STEPS) {
-    return `Step limit exceeded: ${stepCount} >= ${MAX_STEPS}`;
-  }
-  return null;
-};
-
-const checkEmptyProjectId = (projectId: string): string | null => {
-  if (projectId.trim().length === 0) {
-    return "Invalid request: projectId is empty";
-  }
-  return null;
-};
+const checkQueryLength = (query: string): string | null =>
+  query.length > MAX_QUERY_LENGTH
+    ? `Query too long: ${query.length} > ${MAX_QUERY_LENGTH} characters`
+    : null;
 
 const runGuardrailChecks = (
   state: InvestigationStateType
 ): GuardrailResult => {
   const checks: readonly (string | null)[] = [
     checkEmptyProjectId(state.projectId),
+    checkQueryLength(state.query),
     checkCrossTenant(state.projectId, state.sessionProjectId),
-    checkProjectOverride(state.query),
+    checkOwnerMismatch(state.ownerProjectId, state.sessionProjectId),
+    checkProjectOverride(state.query, state.sessionProjectId),
     checkStepLimit(state.stepCount),
   ];
 
   const violations = checks.filter((v): v is string => v !== null);
-  const redactedQuery = redactPii(state.query);
+  const redactedQuery = redactSecrets(state.query);
 
   return {
     passed: violations.length === 0,
@@ -90,12 +93,26 @@ export const inputGuardrailNode = (
     result.passed ? undefined : { error: result.violations.join("; ") }
   );
 
+  if (result.passed) {
+    return {
+      query: result.redactedQuery,
+      ownerProjectId: state.sessionProjectId,
+      guardrailStatus: "pending",
+      guardrailViolations: [],
+      stepCount: 1,
+      trace: [traceEvent],
+    };
+  }
+
   return {
     query: result.redactedQuery,
-    guardrailStatus: result.passed ? "pending" : "blocked",
+    guardrailStatus: "blocked",
     guardrailViolations: result.violations,
-    stepCount: 1,
+    diagnosis: null,
+    anomalies: [],
+    rollups: [],
     trace: [traceEvent],
+    stepCount: 1,
   };
 };
 

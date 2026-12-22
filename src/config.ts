@@ -15,10 +15,5 @@ export const RAG_MIN_SCORE = 0.01;
 
 export const RUNBOOKS_PATH = path.resolve(__dirname, "../corpus/runbooks");
 
-export const CHECKPOINTS_PATH = path.resolve(
-  process.cwd(),
-  ".foggy/checkpoints.sqlite"
-);
-
 export const isDebugMode = (): boolean =>
   process.env["FOGGY_DEBUG"] === "true";

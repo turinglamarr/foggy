@@ -9,6 +9,7 @@ const createBaseState = (
   threadId: "test_thread",
   projectId: "proj_001",
   sessionProjectId: "proj_001",
+  ownerProjectId: "proj_001",
   query: "Test query",
   timeWindow: { fromDate: "2024-01-01", toDate: "2024-01-02" },
   intent: { metrics: ["error", "vital"] },

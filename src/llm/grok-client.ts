@@ -1,4 +1,8 @@
 import type { LlmClient, LlmMessage, LlmResponse, LlmOptions } from "./types.js";
+import {
+  DEFAULT_TIMEOUT_MS,
+  MAX_LLM_RESPONSE_BYTES,
+} from "../security/index.js";
 
 interface GrokChatResponse {
   readonly choices: readonly {
@@ -12,6 +16,55 @@ interface GrokChatResponse {
   };
 }
 
+const GROK_API_URL = "https://api.x.ai/v1/chat/completions";
+
+interface ChunkAccumulator {
+  readonly chunks: readonly Uint8Array[];
+  readonly totalBytes: number;
+}
+
+const readChunks = async (
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxBytes: number,
+  acc: ChunkAccumulator
+): Promise<ChunkAccumulator> => {
+  const { done, value } = await reader.read();
+  if (done) return acc;
+
+  const newTotalBytes = acc.totalBytes + value.length;
+  if (newTotalBytes > maxBytes) {
+    reader.cancel().catch(() => {});
+    throw new Error(`Response exceeds size limit of ${maxBytes} bytes`);
+  }
+
+  return readChunks(reader, maxBytes, {
+    chunks: [...acc.chunks, value],
+    totalBytes: newTotalBytes,
+  });
+};
+
+const combineChunks = (acc: ChunkAccumulator): string => {
+  const combined = new Uint8Array(acc.totalBytes);
+  acc.chunks.reduce((offset, chunk) => {
+    combined.set(chunk, offset);
+    return offset + chunk.length;
+  }, 0);
+  return new TextDecoder().decode(combined);
+};
+
+const readResponseWithSizeLimit = async (
+  response: Response,
+  maxBytes: number
+): Promise<string> => {
+  const reader = response.body?.getReader();
+  if (reader === undefined) {
+    throw new Error("Response body is not readable");
+  }
+
+  const acc = await readChunks(reader, maxBytes, { chunks: [], totalBytes: 0 });
+  return combineChunks(acc);
+};
+
 export const createGrokLlmClient = (
   apiKey: string,
   model: string = "grok-3-mini"
@@ -20,7 +73,7 @@ export const createGrokLlmClient = (
     messages: readonly LlmMessage[],
     options?: LlmOptions
   ): Promise<LlmResponse> => {
-    const response = await fetch("https://api.x.ai/v1/chat/completions", {
+    const response = await fetch(GROK_API_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -36,14 +89,26 @@ export const createGrokLlmClient = (
             ? { type: "json_object" }
             : undefined,
       }),
+      redirect: "error",
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
     });
 
     if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Grok API error: ${response.status} - ${errorText}`);
+      throw new Error(`Grok API error (HTTP ${response.status})`);
     }
 
-    const data = (await response.json()) as GrokChatResponse;
+    const bodyText = await readResponseWithSizeLimit(
+      response,
+      MAX_LLM_RESPONSE_BYTES
+    );
+
+    let data: GrokChatResponse;
+    try {
+      data = JSON.parse(bodyText) as GrokChatResponse;
+    } catch {
+      throw new Error("Invalid JSON response from Grok API");
+    }
+
     const firstChoice = data.choices[0];
 
     if (firstChoice === undefined) {

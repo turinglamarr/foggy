@@ -15,7 +15,7 @@ import { createTraceEvent, generateTraceId } from "../trace/index.js";
 const determineOverallStatus = (
   state: InvestigationStateType
 ): "healthy" | "degraded" | "error" => {
-  if (state.guardrailStatus === "blocked" && state.guardrailViolations.length > 0) {
+  if (state.guardrailStatus !== "passed") {
     return "error";
   }
 
@@ -35,11 +35,7 @@ const determineOverallStatus = (
     (a) => a.severity === "medium"
   );
 
-  if (hasMediumSeverity) {
-    return "degraded";
-  }
-
-  return "healthy";
+  return hasMediumSeverity ? "degraded" : "healthy";
 };
 
 const buildKpis = (state: InvestigationStateType): readonly Kpi[] => {
@@ -181,7 +177,7 @@ const buildErrorCard = (
     type: "highlights",
     rows: state.guardrailViolations.slice(0, 3).map((v, i) => ({
       id: `error_${i}`,
-      label: v,
+      label: v.slice(0, 100),
       severity: "critical" as const,
       deltaPercent: 0,
     })),
@@ -196,7 +192,7 @@ const buildErrorCard = (
     ],
     diagnosisSummary:
       state.guardrailViolations.length > 0
-        ? `Request blocked: ${state.guardrailViolations[0]}`
+        ? `Request blocked: ${state.guardrailViolations[0]?.slice(0, 200) ?? "Unknown violation"}`
         : "An error occurred during investigation",
     citations: [],
     tryAskingPills: [
@@ -215,10 +211,7 @@ export const formatA2uiCardsNode = (
   const startTime = Date.now();
   const traceId = state.trace[0]?.traceId ?? generateTraceId();
 
-  if (
-    state.guardrailStatus === "blocked" &&
-    state.diagnosis === null
-  ) {
+  if (state.guardrailStatus !== "passed") {
     const errorBundle = buildErrorCard(state);
 
     const traceEvent = createTraceEvent(

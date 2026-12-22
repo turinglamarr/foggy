@@ -1,3 +1,5 @@
+import { MAX_QUERY_LENGTH, MAX_QUERY_TOKENS } from "../security/index.js";
+
 export interface TfidfIndex {
   readonly search: (query: string, topK: number) => readonly TfidfResult[];
 }
@@ -8,7 +10,7 @@ export interface TfidfResult {
 }
 
 interface TfidfVector {
-  readonly terms: Readonly<Record<string, number>>;
+  readonly terms: Map<string, number>;
   readonly magnitude: number;
 }
 
@@ -19,25 +21,34 @@ const tokenize = (text: string): readonly string[] =>
     .split(/\s+/)
     .filter((token) => token.length > 1);
 
-const computeTf = (term: string, tokens: readonly string[]): number => {
-  const count = tokens.filter((t) => t === term).length;
-  return count > 0 ? 1 + Math.log(count) : 0;
+const computeTermFrequencies = (tokens: readonly string[]): Map<string, number> => {
+  const frequencies = new Map<string, number>();
+
+  tokens.forEach((token) => {
+    const current = frequencies.get(token) ?? 0;
+    frequencies.set(token, current + 1);
+  });
+
+  return frequencies;
 };
+
+const computeTf = (termCount: number): number =>
+  termCount > 0 ? 1 + Math.log(termCount) : 0;
 
 const computeIdf = (
   term: string,
-  documentFrequencies: Readonly<Record<string, number>>,
+  documentFrequencies: Map<string, number>,
   totalDocs: number
 ): number => {
-  const docFreq = documentFrequencies[term] ?? 0;
+  const docFreq = documentFrequencies.get(term) ?? 0;
   return docFreq > 0 ? Math.log(totalDocs / docFreq) : 0;
 };
 
-const computeMagnitude = (vector: Readonly<Record<string, number>>): number => {
-  const sumOfSquares = Object.values(vector).reduce(
-    (sum, val) => sum + val * val,
-    0
-  );
+const computeMagnitude = (vector: Map<string, number>): number => {
+  let sumOfSquares = 0;
+  vector.forEach((val) => {
+    sumOfSquares = sumOfSquares + val * val;
+  });
   return Math.sqrt(sumOfSquares);
 };
 
@@ -48,12 +59,12 @@ const cosineSimilarity = (v1: TfidfVector, v2: TfidfVector): number => {
 
   let dotProduct = 0;
 
-  for (const [term, weight1] of Object.entries(v1.terms)) {
-    const weight2 = v2.terms[term];
+  v1.terms.forEach((weight1, term) => {
+    const weight2 = v2.terms.get(term);
     if (weight2 !== undefined) {
       dotProduct = dotProduct + weight1 * weight2;
     }
-  }
+  });
 
   return dotProduct / (v1.magnitude * v2.magnitude);
 };
@@ -61,27 +72,31 @@ const cosineSimilarity = (v1: TfidfVector, v2: TfidfVector): number => {
 export const createTfidfIndex = (documents: readonly string[]): TfidfIndex => {
   const tokenizedDocs = documents.map(tokenize);
 
-  const documentFrequencies: Record<string, number> = {};
+  const documentFrequencies = new Map<string, number>();
 
-  for (const tokens of tokenizedDocs) {
-    const uniqueTerms = [...new Set(tokens)];
-    for (const term of uniqueTerms) {
-      documentFrequencies[term] = (documentFrequencies[term] ?? 0) + 1;
-    }
-  }
+  tokenizedDocs.forEach((tokens) => {
+    const uniqueTerms = new Set(tokens);
+    uniqueTerms.forEach((term) => {
+      const current = documentFrequencies.get(term) ?? 0;
+      documentFrequencies.set(term, current + 1);
+    });
+  });
 
   const totalDocs = documents.length;
 
   const documentVectors: readonly TfidfVector[] = tokenizedDocs.map(
     (tokens) => {
-      const terms: Record<string, number> = {};
-      const uniqueTerms = [...new Set(tokens)];
+      const termCounts = computeTermFrequencies(tokens);
+      const terms = new Map<string, number>();
 
-      for (const term of uniqueTerms) {
-        const tf = computeTf(term, tokens);
+      termCounts.forEach((count, term) => {
+        const tf = computeTf(count);
         const idf = computeIdf(term, documentFrequencies, totalDocs);
-        terms[term] = tf * idf;
-      }
+        const tfidf = tf * idf;
+        if (Number.isFinite(tfidf)) {
+          terms.set(term, tfidf);
+        }
+      });
 
       return {
         terms,
@@ -92,28 +107,34 @@ export const createTfidfIndex = (documents: readonly string[]): TfidfIndex => {
 
   return {
     search: (query: string, topK: number): readonly TfidfResult[] => {
-      const queryTokens = tokenize(query);
-      const queryTerms: Record<string, number> = {};
-      const uniqueQueryTerms = [...new Set(queryTokens)];
+      const cappedQuery = query.slice(0, MAX_QUERY_LENGTH);
+      const allQueryTokens = tokenize(cappedQuery);
+      const queryTokens = allQueryTokens.slice(0, MAX_QUERY_TOKENS);
 
-      for (const term of uniqueQueryTerms) {
-        const tf = computeTf(term, queryTokens);
+      const queryTermCounts = computeTermFrequencies(queryTokens);
+      const queryTerms = new Map<string, number>();
+
+      queryTermCounts.forEach((count, term) => {
+        const tf = computeTf(count);
         const idf = computeIdf(term, documentFrequencies, totalDocs);
-        queryTerms[term] = tf * idf;
-      }
+        const tfidf = tf * idf;
+        if (Number.isFinite(tfidf)) {
+          queryTerms.set(term, tfidf);
+        }
+      });
 
       const queryVector: TfidfVector = {
         terms: queryTerms,
         magnitude: computeMagnitude(queryTerms),
       };
 
-      const scores: TfidfResult[] = documentVectors.map((docVector, index) => ({
+      const scores: readonly TfidfResult[] = documentVectors.map((docVector, index) => ({
         docIndex: index,
         score: cosineSimilarity(queryVector, docVector),
       }));
 
-      return scores
-        .filter((r) => r.score > 0)
+      return [...scores]
+        .filter((r) => r.score > 0 && Number.isFinite(r.score))
         .sort((a, b) => b.score - a.score)
         .slice(0, topK);
     },

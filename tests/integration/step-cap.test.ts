@@ -10,6 +10,7 @@ describe("Step Cap Enforcement", () => {
     threadId: "test_step_cap",
     projectId: "proj_001",
     sessionProjectId: "proj_001",
+    ownerProjectId: "proj_001",
     query: "Show checkout errors",
     timeWindow: { fromDate: "2024-01-15", toDate: "2024-01-16" },
     intent: { metrics: [] },

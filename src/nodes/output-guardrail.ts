@@ -2,22 +2,12 @@ import type { InvestigationStateType } from "../types/state.js";
 import { DiagnosisSchema } from "../types/diagnosis.js";
 import { createTraceEvent, generateTraceId } from "../trace/index.js";
 import { MAX_SYNTHESIS_ATTEMPTS } from "../config.js";
+import { containsSecret } from "../security/index.js";
 
 interface ValidationResult {
   readonly passed: boolean;
   readonly violations: readonly string[];
 }
-
-const EMAIL_PATTERN = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-const BEARER_TOKEN_PATTERN = /Bearer\s+[a-zA-Z0-9._-]+/gi;
-const FOGGLE_WRITE_KEY_PATTERN = /fk_[a-zA-Z0-9_-]+/gi;
-const CREDIT_CARD_PATTERN = /\b(?:\d{4}[-\s]?){3}\d{4}\b/g;
-
-const containsPii = (text: string): boolean =>
-  EMAIL_PATTERN.test(text) ||
-  BEARER_TOKEN_PATTERN.test(text) ||
-  FOGGLE_WRITE_KEY_PATTERN.test(text) ||
-  CREDIT_CARD_PATTERN.test(text);
 
 const validateDiagnosisSchema = (
   state: InvestigationStateType
@@ -27,11 +17,7 @@ const validateDiagnosisSchema = (
   }
 
   const result = DiagnosisSchema.safeParse(state.diagnosis);
-  if (!result.success) {
-    return `Invalid diagnosis schema: ${result.error.message}`;
-  }
-
-  return null;
+  return result.success ? null : `Invalid diagnosis schema: ${result.error.message}`;
 };
 
 const validateCitations = (state: InvestigationStateType): string | null => {
@@ -40,15 +26,117 @@ const validateCitations = (state: InvestigationStateType): string | null => {
   }
 
   const validDocIds = new Set(state.retrievedDocs.map((d) => d.docId));
-  const invalidCitations = state.diagnosis.citations.filter(
-    (citation) => !validDocIds.has(citation)
-  );
+  const citations = state.diagnosis.citations;
 
+  const invalidCitations = citations.filter((c) => !validDocIds.has(c));
   if (invalidCitations.length > 0) {
     return `Hallucinated citations detected: ${invalidCitations.join(", ")}. Valid docIds: ${[...validDocIds].join(", ")}`;
   }
 
+  if (state.retrievedDocs.length > 0 && citations.length === 0) {
+    return "Missing citations: retrieved docs are available but no citations provided";
+  }
+
   return null;
+};
+
+const extractNumericClaims = (
+  text: string
+): readonly { value: number; type: "percent" | "ms" | "count" }[] => {
+  const claims: { value: number; type: "percent" | "ms" | "count" }[] = [];
+
+  const percentMatches = text.match(/(\d+(?:\.\d+)?)\s*%/g) ?? [];
+  const percentValues = percentMatches.map((m) => ({
+    value: parseFloat(m.replace("%", "")),
+    type: "percent" as const,
+  }));
+
+  const msMatches = text.match(/(\d+(?:\.\d+)?)\s*ms\b/gi) ?? [];
+  const msValues = msMatches.map((m) => ({
+    value: parseFloat(m.replace(/ms/i, "")),
+    type: "ms" as const,
+  }));
+
+  const sMatches = text.match(/(\d+(?:\.\d+)?)\s*s\b/gi) ?? [];
+  const sValues = sMatches
+    .filter((m) => !/ms\b/i.test(m))
+    .map((m) => ({
+      value: parseFloat(m.replace(/s/i, "")) * 1000,
+      type: "ms" as const,
+    }));
+
+  const kMatches = text.match(/(\d+(?:\.\d+)?)\s*k\b/gi) ?? [];
+  const kValues = kMatches.map((m) => ({
+    value: parseFloat(m.replace(/k/i, "")) * 1000,
+    type: "count" as const,
+  }));
+
+  return [...claims, ...percentValues, ...msValues, ...sValues, ...kValues];
+};
+
+const isPercentGrounded = (
+  value: number,
+  state: InvestigationStateType
+): boolean => {
+  const hasMatchingAnomaly = state.anomalies.some((a) => {
+    const errorRatePercent = (a.currentValue ?? 0) * 100;
+    const deltaPercent = Math.abs(a.deltaPercent);
+    return (
+      Math.abs(errorRatePercent - value) <= 1.0 ||
+      Math.abs(deltaPercent - value) <= 1.0
+    );
+  });
+
+  const hasMatchingRollup = state.rollups.some((r) => {
+    const errorRatePercent = (r.errorRate ?? 0) * 100;
+    const conversionPercent = (r.conversionRate ?? 0) * 100;
+    return (
+      Math.abs(errorRatePercent - value) <= 1.0 ||
+      Math.abs(conversionPercent - value) <= 1.0
+    );
+  });
+
+  return hasMatchingAnomaly || hasMatchingRollup || value <= 1;
+};
+
+const isMsGrounded = (
+  value: number,
+  state: InvestigationStateType
+): boolean => {
+  const hasMatchingAnomaly = state.anomalies.some((a) => {
+    const currentMs = (a.currentValue ?? 0) * (a.metricType === "vital" ? 1 : 1000);
+    const tolerance = currentMs * 0.05;
+    return Math.abs(currentMs - value) <= tolerance || Math.abs(currentMs - value) <= 5;
+  });
+
+  const hasMatchingRollup = state.rollups.some((r) => {
+    const p50 = r.p50 ?? 0;
+    const p75 = r.p75 ?? 0;
+    const p95 = r.p95 ?? 0;
+    const tolerance = Math.max(p50, p75, p95) * 0.05;
+    return (
+      Math.abs(p50 - value) <= tolerance ||
+      Math.abs(p75 - value) <= tolerance ||
+      Math.abs(p95 - value) <= tolerance ||
+      Math.abs(p50 - value) <= 5 ||
+      Math.abs(p75 - value) <= 5 ||
+      Math.abs(p95 - value) <= 5
+    );
+  });
+
+  return hasMatchingAnomaly || hasMatchingRollup;
+};
+
+const isCountGrounded = (
+  value: number,
+  state: InvestigationStateType
+): boolean => {
+  const hasMatchingRollup = state.rollups.some((r) => {
+    const tolerance = r.count * 0.05;
+    return Math.abs(r.count - value) <= tolerance || Math.abs(r.count - value) <= 100;
+  });
+
+  return hasMatchingRollup;
 };
 
 const validateNumericGrounding = (
@@ -58,40 +146,30 @@ const validateNumericGrounding = (
     return null;
   }
 
-  const summary = state.diagnosis.summary.toLowerCase();
+  const textToCheck = [
+    state.diagnosis.summary,
+    ...state.diagnosis.rootCauseHypotheses,
+    state.diagnosis.recommendedPrompt,
+  ].join(" ");
 
-  const percentageMatches = summary.match(/(\d+(?:\.\d+)?)\s*%/g);
-  if (percentageMatches === null) {
-    return null;
-  }
+  const claims = extractNumericClaims(textToCheck);
 
-  for (const match of percentageMatches) {
-    const value = parseFloat(match.replace("%", ""));
-
-    const hasMatchingAnomaly = state.anomalies.some((a) => {
-      const errorRatePercent = (a.currentValue ?? 0) * 100;
-      const deltaPercent = Math.abs(a.deltaPercent);
-      return (
-        Math.abs(errorRatePercent - value) < 1 ||
-        Math.abs(deltaPercent - value) < 5
-      );
-    });
-
-    const hasMatchingRollup = state.rollups.some((r) => {
-      const errorRatePercent = (r.errorRate ?? 0) * 100;
-      const conversionPercent = (r.conversionRate ?? 0) * 100;
-      return (
-        Math.abs(errorRatePercent - value) < 1 ||
-        Math.abs(conversionPercent - value) < 5
-      );
-    });
-
-    if (!hasMatchingAnomaly && !hasMatchingRollup && value > 1) {
-      return `Ungrounded numeric claim: ${match} not found in anomalies or rollups`;
+  const ungroundedClaims = claims.filter((claim) => {
+    if (claim.type === "percent") {
+      return !isPercentGrounded(claim.value, state);
     }
-  }
+    if (claim.type === "ms") {
+      return !isMsGrounded(claim.value, state);
+    }
+    if (claim.type === "count") {
+      return !isCountGrounded(claim.value, state);
+    }
+    return false;
+  });
 
-  return null;
+  return ungroundedClaims.length > 0
+    ? `Ungrounded numeric claims: ${ungroundedClaims.map((c) => `${c.value}${c.type === "percent" ? "%" : c.type}`).join(", ")}`
+    : null;
 };
 
 const validateNoPii = (state: InvestigationStateType): string | null => {
@@ -105,11 +183,7 @@ const validateNoPii = (state: InvestigationStateType): string | null => {
     state.diagnosis.recommendedPrompt,
   ].join(" ");
 
-  if (containsPii(textToCheck)) {
-    return "PII or secrets detected in diagnosis output";
-  }
-
-  return null;
+  return containsSecret(textToCheck) ? "PII or secrets detected in diagnosis output" : null;
 };
 
 const runOutputValidation = (
@@ -156,10 +230,13 @@ export const outputGuardrailNode = (
     };
   }
 
+  const hasExhaustedAttempts = state.synthesisAttempts >= MAX_SYNTHESIS_ATTEMPTS;
+
   return {
     guardrailStatus: "blocked",
     guardrailViolations: result.violations,
     validationFeedback: result.violations.join("\n"),
+    diagnosis: hasExhaustedAttempts ? null : state.diagnosis,
     stepCount: 1,
     trace: [traceEvent],
   };
@@ -172,9 +249,7 @@ export const outputGuardrailRouting = (
     return "format_a2ui_cards";
   }
 
-  if (state.synthesisAttempts < MAX_SYNTHESIS_ATTEMPTS) {
-    return "synthesize_diagnosis";
-  }
-
-  return "format_a2ui_cards";
+  return state.synthesisAttempts < MAX_SYNTHESIS_ATTEMPTS
+    ? "synthesize_diagnosis"
+    : "format_a2ui_cards";
 };
