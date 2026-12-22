@@ -56,7 +56,7 @@ app.options("/v1/beacon", (req, res) => {
 2. **Update CSP**: Add beacon domain to connect-src directive.
 
 ```
-Content-Security-Policy: connect-src 'self' https://ingest.foggle.io
+Content-Security-Policy: connect-src 'self' https://ingest.foggle.turinglamarr.xyz
 ```
 
 3. **Use HTTPS everywhere**: Ensure beacon endpoint uses HTTPS.

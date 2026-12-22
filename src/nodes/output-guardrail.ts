@@ -115,27 +115,14 @@ const validateNoPii = (state: InvestigationStateType): string | null => {
 const runOutputValidation = (
   state: InvestigationStateType
 ): ValidationResult => {
-  const violations: string[] = [];
+  const checks: readonly (string | null)[] = [
+    validateDiagnosisSchema(state),
+    validateCitations(state),
+    validateNumericGrounding(state),
+    validateNoPii(state),
+  ];
 
-  const schemaViolation = validateDiagnosisSchema(state);
-  if (schemaViolation !== null) {
-    violations.push(schemaViolation);
-  }
-
-  const citationViolation = validateCitations(state);
-  if (citationViolation !== null) {
-    violations.push(citationViolation);
-  }
-
-  const numericViolation = validateNumericGrounding(state);
-  if (numericViolation !== null) {
-    violations.push(numericViolation);
-  }
-
-  const piiViolation = validateNoPii(state);
-  if (piiViolation !== null) {
-    violations.push(piiViolation);
-  }
+  const violations = checks.filter((v): v is string => v !== null);
 
   return {
     passed: violations.length === 0,

@@ -43,36 +43,36 @@ const determineOverallStatus = (
 };
 
 const buildKpis = (state: InvestigationStateType): readonly Kpi[] => {
-  const kpis: Kpi[] = [];
-
   const totalVisits = state.rollups.reduce((sum, r) => sum + r.count, 0);
-  kpis.push({
-    label: "active today",
-    value: totalVisits > 1000 ? `${(totalVisits / 1000).toFixed(1)}k` : `${totalVisits}`,
-    trend: "flat",
-  });
-
   const vitalRollups = state.rollups.filter((r) => r.metricType === "vital");
   const avgP75 =
     vitalRollups.length > 0
       ? vitalRollups.reduce((sum, r) => sum + (r.p75 ?? 0), 0) / vitalRollups.length
       : 0;
-  const smoothVisitsPercent = avgP75 < 200 ? 95 : avgP75 < 400 ? 80 : 65;
-  kpis.push({
-    label: "smooth visits",
-    value: `${smoothVisitsPercent}%`,
-    trend: avgP75 > 300 ? "down" : "flat",
-  });
-
   const avgLoadTime =
     vitalRollups.length > 0
       ? vitalRollups.reduce((sum, r) => sum + (r.p50 ?? 0), 0) / vitalRollups.length
       : 0;
-  kpis.push({
-    label: "load time",
-    value: `${Math.round(avgLoadTime)}ms`,
-    trend: avgLoadTime > 200 ? "down" : "flat",
-  });
+
+  const smoothVisitsPercent = avgP75 < 200 ? 95 : avgP75 < 400 ? 80 : 65;
+
+  const kpis: readonly Kpi[] = [
+    {
+      label: "active today",
+      value: totalVisits > 1000 ? `${(totalVisits / 1000).toFixed(1)}k` : `${totalVisits}`,
+      trend: "flat" as const,
+    },
+    {
+      label: "smooth visits",
+      value: `${smoothVisitsPercent}%`,
+      trend: avgP75 > 300 ? ("down" as const) : ("flat" as const),
+    },
+    {
+      label: "load time",
+      value: `${Math.round(avgLoadTime)}ms`,
+      trend: avgLoadTime > 200 ? ("down" as const) : ("flat" as const),
+    },
+  ];
 
   return kpis.slice(0, 3);
 };
@@ -128,51 +128,37 @@ const buildFunnelSteps = (
 const buildTryAskingPills = (
   state: InvestigationStateType
 ): readonly TryAskingPill[] => {
-  const pills: TryAskingPill[] = [];
+  const conditionalPills: readonly (TryAskingPill | null)[] = [
+    state.intent.browser !== undefined
+      ? { id: "pill_browser_comparison", text: `Compare ${state.intent.browser} vs Chrome performance` }
+      : null,
+    state.anomalies.some((a) => a.metricType === "error")
+      ? { id: "pill_error_trends", text: "Show error trends for the past week" }
+      : null,
+    state.anomalies.some((a) => a.metricType === "vital")
+      ? { id: "pill_inp_breakdown", text: "What is causing the INP regression?" }
+      : null,
+  ];
 
-  if (state.intent.browser !== undefined) {
-    pills.push({
-      id: "pill_browser_comparison",
-      text: `Compare ${state.intent.browser} vs Chrome performance`,
-    });
-  }
+  const activePills = conditionalPills.filter((p): p is TryAskingPill => p !== null);
+  const basePills: readonly TryAskingPill[] = [
+    ...activePills,
+    { id: "pill_recommendations", text: "What should I fix first?" },
+  ];
 
-  if (state.anomalies.some((a) => a.metricType === "error")) {
-    pills.push({
-      id: "pill_error_trends",
-      text: "Show error trends for the past week",
-    });
-  }
+  const defaultTexts: readonly string[] = [
+    "Show me the top issues",
+    "Compare to last week",
+    "What changed recently?",
+    "Show me the full report",
+  ];
 
-  if (state.anomalies.some((a) => a.metricType === "vital")) {
-    pills.push({
-      id: "pill_inp_breakdown",
-      text: "What is causing the INP regression?",
-    });
-  }
+  const paddingNeeded = Math.max(0, 4 - basePills.length);
+  const paddingPills: readonly TryAskingPill[] = defaultTexts
+    .slice(0, paddingNeeded)
+    .map((text, i) => ({ id: `pill_default_${i}`, text }));
 
-  pills.push({
-    id: "pill_recommendations",
-    text: "What should I fix first?",
-  });
-
-  return pills.slice(0, 4).concat(
-    pills.length < 4
-      ? Array(4 - pills.length)
-          .fill(null)
-          .map((_, i) => ({
-            id: `pill_default_${i}`,
-            text:
-              i === 0
-                ? "Show me the top issues"
-                : i === 1
-                  ? "Compare to last week"
-                  : i === 2
-                    ? "What changed recently?"
-                    : "Show me the full report",
-          }))
-      : []
-  ).slice(0, 4);
+  return [...basePills.slice(0, 4), ...paddingPills].slice(0, 4);
 };
 
 const buildErrorCard = (

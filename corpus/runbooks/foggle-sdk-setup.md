@@ -34,7 +34,7 @@ Foggle.init({
   writeKey: "fk_your_write_key",
   projectId: "your_project_id",
   beaconSink: {
-    endpoint: "https://ingest.foggle.io/v1/beacon",
+    endpoint: "https://ingest.foggle.turinglamarr.xyz/v1/beacon",
     batchSize: 10,
     flushInterval: 5000,
   },

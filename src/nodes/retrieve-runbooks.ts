@@ -20,27 +20,23 @@ export const resetSearchIndexCache = (): void => {
 };
 
 const buildSearchQuery = (state: InvestigationStateType): string => {
-  const queryParts: string[] = [state.query];
+  const baseQuery = [state.query];
+  const intentParts = [state.intent.route, state.intent.browser].filter(
+    (p): p is string => p !== undefined
+  );
 
-  if (state.intent.route !== undefined) {
-    queryParts.push(state.intent.route);
-  }
+  const anomalyParts = state.anomalies.flatMap((anomaly) => {
+    const metricKeywords: Record<string, string> = {
+      error: "error",
+      vital: "INP LCP performance vital",
+    };
+    const keyword = metricKeywords[anomaly.metricType];
+    return keyword !== undefined
+      ? [anomaly.description, keyword]
+      : [anomaly.description];
+  });
 
-  if (state.intent.browser !== undefined) {
-    queryParts.push(state.intent.browser);
-  }
-
-  for (const anomaly of state.anomalies) {
-    queryParts.push(anomaly.description);
-    if (anomaly.metricType === "error") {
-      queryParts.push("error");
-    }
-    if (anomaly.metricType === "vital") {
-      queryParts.push("INP LCP performance vital");
-    }
-  }
-
-  return queryParts.join(" ");
+  return [...baseQuery, ...intentParts, ...anomalyParts].join(" ");
 };
 
 export const retrieveRunbooksNode = (

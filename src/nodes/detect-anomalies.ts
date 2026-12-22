@@ -156,42 +156,34 @@ const detectConversionDrop = (
   };
 };
 
+const detectAnomaliesForGroup = (
+  group: GroupedRollups,
+  rollups: readonly RollupRecord[]
+): readonly AnomalyFinding[] => {
+  const firstRecord = group.records[0];
+  if (firstRecord === undefined) return [];
+
+  const { metricType, route } = firstRecord;
+  const baseline = computeBaseline(rollups, metricType, route, "Chrome");
+
+  const detectors: Record<string, () => AnomalyFinding | null> = {
+    error: () => detectErrorRateSpike(group, baseline),
+    vital: () => detectVitalRegression(group, baseline),
+    route: () => detectConversionDrop(group, baseline),
+  };
+
+  const detector = detectors[metricType];
+  if (detector === undefined) return [];
+
+  const anomaly = detector();
+  return anomaly !== null ? [anomaly] : [];
+};
+
 const detectAnomalies = (
   rollups: readonly RollupRecord[]
 ): readonly AnomalyFinding[] => {
   const groups = groupRollups(rollups);
-  const anomalies: AnomalyFinding[] = [];
-
-  for (const group of groups) {
-    const firstRecord = group.records[0];
-    if (firstRecord === undefined) continue;
-
-    const { metricType, route } = firstRecord;
-    const baseline = computeBaseline(rollups, metricType, route, "Chrome");
-
-    if (metricType === "error") {
-      const anomaly = detectErrorRateSpike(group, baseline);
-      if (anomaly !== null) {
-        anomalies.push(anomaly);
-      }
-    }
-
-    if (metricType === "vital") {
-      const anomaly = detectVitalRegression(group, baseline);
-      if (anomaly !== null) {
-        anomalies.push(anomaly);
-      }
-    }
-
-    if (metricType === "route") {
-      const anomaly = detectConversionDrop(group, baseline);
-      if (anomaly !== null) {
-        anomalies.push(anomaly);
-      }
-    }
-  }
-
-  return anomalies;
+  return groups.flatMap((group) => detectAnomaliesForGroup(group, rollups));
 };
 
 export const detectAnomaliesNode = (

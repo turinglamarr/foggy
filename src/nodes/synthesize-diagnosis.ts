@@ -27,45 +27,47 @@ Never invent or hallucinate docIds. If no runbooks are relevant, use citations: 
 };
 
 const buildUserPrompt = (state: InvestigationStateType): string => {
-  const sections: string[] = [];
+  const querySection = `## User Query\n${state.query}`;
 
-  sections.push(`## User Query\n${state.query}`);
+  const intentSection =
+    state.intent.route !== undefined || state.intent.browser !== undefined
+      ? `## Extracted Intent\nRoute: ${state.intent.route ?? "any"}\nBrowser: ${state.intent.browser ?? "any"}\nMetrics: ${state.intent.metrics.join(", ")}`
+      : null;
 
-  if (state.intent.route !== undefined || state.intent.browser !== undefined) {
-    sections.push(
-      `## Extracted Intent\nRoute: ${state.intent.route ?? "any"}\nBrowser: ${state.intent.browser ?? "any"}\nMetrics: ${state.intent.metrics.join(", ")}`
-    );
-  }
+  const anomalySection =
+    state.anomalies.length > 0
+      ? `## Detected Anomalies\n${state.anomalies
+          .map(
+            (a) =>
+              `- [${a.severity.toUpperCase()}] ${a.description} (${a.browser} on ${a.route}, delta: ${a.deltaPercent.toFixed(1)}%)`
+          )
+          .join("\n")}`
+      : "## Detected Anomalies\nNo significant anomalies detected.";
 
-  if (state.anomalies.length > 0) {
-    const anomalyLines = state.anomalies.map(
-      (a) =>
-        `- [${a.severity.toUpperCase()}] ${a.description} (${a.browser} on ${a.route}, delta: ${a.deltaPercent.toFixed(1)}%)`
-    );
-    sections.push(`## Detected Anomalies\n${anomalyLines.join("\n")}`);
-  } else {
-    sections.push("## Detected Anomalies\nNo significant anomalies detected.");
-  }
+  const runbookSection =
+    state.retrievedDocs.length > 0
+      ? `## Retrieved Runbooks\n${state.retrievedDocs
+          .map(
+            (d) =>
+              `### docId: ${d.docId}\nTitle: ${d.title}\nHeading: ${d.heading}\nExcerpt: ${d.excerpt}`
+          )
+          .join("\n\n")}`
+      : "## Retrieved Runbooks\nNo matching runbooks found. Base your analysis on the anomaly data only.";
 
-  if (state.retrievedDocs.length > 0) {
-    const docLines = state.retrievedDocs.map(
-      (d) =>
-        `### docId: ${d.docId}\nTitle: ${d.title}\nHeading: ${d.heading}\nExcerpt: ${d.excerpt}`
-    );
-    sections.push(`## Retrieved Runbooks\n${docLines.join("\n\n")}`);
-  } else {
-    sections.push(
-      "## Retrieved Runbooks\nNo matching runbooks found. Base your analysis on the anomaly data only."
-    );
-  }
+  const feedbackSection =
+    state.validationFeedback !== null
+      ? `## Validation Feedback (MUST FIX)\n${state.validationFeedback}`
+      : null;
 
-  if (state.validationFeedback !== null) {
-    sections.push(
-      `## Validation Feedback (MUST FIX)\n${state.validationFeedback}`
-    );
-  }
+  const sections: readonly (string | null)[] = [
+    querySection,
+    intentSection,
+    anomalySection,
+    runbookSection,
+    feedbackSection,
+  ];
 
-  return sections.join("\n\n");
+  return sections.filter((s): s is string => s !== null).join("\n\n");
 };
 
 export const createSynthesizeDiagnosisNode = (

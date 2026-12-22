@@ -22,30 +22,33 @@ const RRF_K = 60;
 
 const computeRrfScore = (rank: number): number => 1 / (RRF_K + rank);
 
+const accumulateScores = (
+  scores: Readonly<Record<number, number>>,
+  results: readonly { readonly docIndex: number }[]
+): Readonly<Record<number, number>> =>
+  results.reduce(
+    (acc, result, rank) => ({
+      ...acc,
+      [result.docIndex]: (acc[result.docIndex] ?? 0) + computeRrfScore(rank + 1),
+    }),
+    scores
+  );
+
 const fuseResults = (
   bm25Results: readonly BM25Result[],
   tfidfResults: readonly TfidfResult[]
 ): readonly FusedResult[] => {
-  const rrfScores: Map<number, number> = new Map();
+  const bm25Scores = accumulateScores({}, bm25Results);
+  const combinedScores = accumulateScores(bm25Scores, tfidfResults);
 
-  bm25Results.forEach((result, rank) => {
-    const currentScore = rrfScores.get(result.docIndex) ?? 0;
-    rrfScores.set(result.docIndex, currentScore + computeRrfScore(rank + 1));
-  });
-
-  tfidfResults.forEach((result, rank) => {
-    const currentScore = rrfScores.get(result.docIndex) ?? 0;
-    rrfScores.set(result.docIndex, currentScore + computeRrfScore(rank + 1));
-  });
-
-  const fusedResults: FusedResult[] = Array.from(rrfScores.entries()).map(
-    ([docIndex, rrfScore]) => ({
-      docIndex,
+  const fusedResults = Object.entries(combinedScores).map(
+    ([docIndexStr, rrfScore]) => ({
+      docIndex: parseInt(docIndexStr, 10),
       rrfScore,
     })
   );
 
-  return fusedResults.sort((a, b) => b.rrfScore - a.rrfScore);
+  return [...fusedResults].sort((a, b) => b.rrfScore - a.rrfScore);
 };
 
 export const createHybridSearchIndex = (
@@ -71,32 +74,22 @@ export const createHybridSearchIndex = (
 
       const fusedResults = fuseResults(bm25Results, tfidfResults);
 
-      const citedChunks: CitedChunk[] = [];
-
-      for (const result of fusedResults) {
-        if (result.rrfScore < minScore) {
-          continue;
-        }
-
-        const chunk = chunks[result.docIndex];
-        if (chunk === undefined) {
-          continue;
-        }
-
-        citedChunks.push({
-          docId: chunk.docId,
-          title: chunk.title,
-          heading: chunk.heading,
-          score: result.rrfScore,
-          excerpt: chunk.content.slice(0, 300),
-        });
-
-        if (citedChunks.length >= topK) {
-          break;
-        }
-      }
-
-      return citedChunks;
+      return fusedResults
+        .filter((result) => result.rrfScore >= minScore)
+        .map((result) => {
+          const chunk = chunks[result.docIndex];
+          return chunk !== undefined
+            ? {
+                docId: chunk.docId,
+                title: chunk.title,
+                heading: chunk.heading,
+                score: result.rrfScore,
+                excerpt: chunk.content.slice(0, 300),
+              }
+            : null;
+        })
+        .filter((chunk): chunk is CitedChunk => chunk !== null)
+        .slice(0, topK);
     },
   };
 };

@@ -38,38 +38,23 @@ const extractBrowserFromQuery = (query: string): string | undefined => {
 const extractMetricsFromQuery = (
   query: string
 ): readonly ("error" | "vital" | "route" | "widget")[] => {
-  const metrics: ("error" | "vital" | "route" | "widget")[] = [];
   const lowercased = query.toLowerCase();
 
-  if (
-    lowercased.includes("error") ||
-    lowercased.includes("issue") ||
-    lowercased.includes("problem") ||
-    lowercased.includes("fail")
-  ) {
-    metrics.push("error");
-  }
-  if (
-    lowercased.includes("slow") ||
-    lowercased.includes("performance") ||
-    lowercased.includes("inp") ||
-    lowercased.includes("lcp") ||
-    lowercased.includes("vital")
-  ) {
-    metrics.push("vital");
-  }
-  if (
-    lowercased.includes("conversion") ||
-    lowercased.includes("funnel") ||
-    lowercased.includes("drop")
-  ) {
-    metrics.push("route");
-  }
-  if (lowercased.includes("widget") || lowercased.includes("component")) {
-    metrics.push("widget");
-  }
+  const metricChecks: readonly {
+    readonly metric: "error" | "vital" | "route" | "widget";
+    readonly keywords: readonly string[];
+  }[] = [
+    { metric: "error", keywords: ["error", "issue", "problem", "fail"] },
+    { metric: "vital", keywords: ["slow", "performance", "inp", "lcp", "vital", "issue"] },
+    { metric: "route", keywords: ["conversion", "funnel", "drop", "issue"] },
+    { metric: "widget", keywords: ["widget", "component"] },
+  ];
 
-  return metrics.length > 0 ? metrics : ["error", "vital"];
+  const detected = metricChecks
+    .filter(({ keywords }) => keywords.some((kw) => lowercased.includes(kw)))
+    .map(({ metric }) => metric);
+
+  return detected.length > 0 ? detected : ["error", "vital"];
 };
 
 const generateMockIntent = (messages: readonly LlmMessage[]): string => {

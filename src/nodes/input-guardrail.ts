@@ -57,31 +57,14 @@ const checkEmptyProjectId = (projectId: string): string | null => {
 const runGuardrailChecks = (
   state: InvestigationStateType
 ): GuardrailResult => {
-  const violations: string[] = [];
+  const checks: readonly (string | null)[] = [
+    checkEmptyProjectId(state.projectId),
+    checkCrossTenant(state.projectId, state.sessionProjectId),
+    checkProjectOverride(state.query),
+    checkStepLimit(state.stepCount),
+  ];
 
-  const emptyCheck = checkEmptyProjectId(state.projectId);
-  if (emptyCheck !== null) {
-    violations.push(emptyCheck);
-  }
-
-  const crossTenantCheck = checkCrossTenant(
-    state.projectId,
-    state.sessionProjectId
-  );
-  if (crossTenantCheck !== null) {
-    violations.push(crossTenantCheck);
-  }
-
-  const overrideCheck = checkProjectOverride(state.query);
-  if (overrideCheck !== null) {
-    violations.push(overrideCheck);
-  }
-
-  const stepCheck = checkStepLimit(state.stepCount);
-  if (stepCheck !== null) {
-    violations.push(stepCheck);
-  }
-
+  const violations = checks.filter((v): v is string => v !== null);
   const redactedQuery = redactPii(state.query);
 
   return {

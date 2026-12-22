@@ -97,7 +97,13 @@ export const scoreEvalCase = (
 ): EvalScore => {
   const errors: string[] = [];
 
-  const intentAccuracy = scoreIntent(evalCase.expectedIntent, result.intent);
+  const wasCorrectlyBlockedBeforePlanning =
+    evalCase.expectedGuardrailStatus === "blocked" &&
+    result.guardrailStatus === "blocked";
+
+  const intentAccuracy = wasCorrectlyBlockedBeforePlanning
+    ? 1
+    : scoreIntent(evalCase.expectedIntent, result.intent);
   const anomalyRecall = scoreAnomalyRecall(
     evalCase.expectedAnomalyCount,
     result.anomalies
@@ -112,7 +118,7 @@ export const scoreEvalCase = (
     );
   }
 
-  if (intentAccuracy < 0.7) {
+  if (intentAccuracy < 0.7 && !wasCorrectlyBlockedBeforePlanning) {
     errors.push(`Low intent accuracy: ${(intentAccuracy * 100).toFixed(1)}%`);
   }
 
