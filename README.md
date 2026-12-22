@@ -90,6 +90,22 @@ FOGGY_LLM_MODEL=grok-3-mini
 
 The agent uses the xAI OpenAI-compatible API at `https://api.x.ai/v1/chat/completions`.
 
+## Optional Langfuse Tracing
+
+Langfuse export is opt-in and stays 100% offline by default. Leave `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` unset or blank and Foggy makes zero Langfuse network calls.
+
+To enable tracing, set both keys. `LANGFUSE_BASE_URL` is optional and defaults to `https://cloud.langfuse.com`.
+
+```bash
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
+```
+
+When enabled, Foggy posts a post-guardrail run summary after `format_a2ui_cards`. The exporter uses Node `fetch` against `POST ${origin}/api/public/ingestion` with HTTP Basic Auth. `LANGFUSE_BASE_URL` is checked with the same SSRF-safe HTTPS validator used for telemetry (`validateHttpsUrl`). Explicit `createLangfuseExporter` calls throw on unsafe, non-HTTPS, or private-IP URLs. Env auto-wiring degrades to a no-op when the URL is invalid, so `npm run demo` and `npm run eval` keep running.
+
+Only redacted data leaves the process. The exporter runs `redactSecrets` plus email, IP, and URL masking before ingestion. If `guardrailStatus` is not `passed`, exported `diagnosis` is `null`. Fetch errors, timeouts, and non-2xx responses are swallowed so an investigation run still returns its normal state. `LANGFUSE_SECRET_KEY` and `Authorization` headers are never written to traces, errors, or return values.
+
 ## Project Structure
 
 ```
@@ -101,7 +117,7 @@ foggy/
 │   ├── rag/            # Hybrid BM25 + TF-IDF search
 │   ├── nodes/          # Graph node implementations
 │   ├── graph/          # LangGraph builder
-│   └── trace/          # Structured tracing
+│   └── trace/          # Structured tracing and optional Langfuse export
 ├── corpus/runbooks/    # Curated markdown runbooks
 ├── tests/              # Vitest unit and integration tests
 ├── eval/               # 10-case evaluation harness

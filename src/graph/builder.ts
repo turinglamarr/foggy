@@ -20,12 +20,17 @@ import {
 } from "../nodes/index.js";
 import { validateThreadId, buildCheckpointKey } from "../security/index.js";
 import { GRAPH_RECURSION_LIMIT } from "../config.js";
+import {
+  createLangfuseExporterFromEnv,
+  type TraceExporter,
+} from "../trace/index.js";
 
 export interface GraphBuilderOptions {
   readonly llmClient: LlmClient;
   readonly telemetryClient: TelemetryClient;
   readonly checkpointer?: BaseCheckpointSaver;
   readonly useCheckpointing?: boolean;
+  readonly traceExporter?: TraceExporter | null;
 }
 
 export interface InvokeOptions {
@@ -210,9 +215,25 @@ const buildFailClosedState = (
   };
 };
 
+const exportCompletedRun = async (
+  traceExporter: TraceExporter | null,
+  finalState: InvestigationStateType
+): Promise<void> => {
+  if (traceExporter === null) {
+    return;
+  }
+
+  try {
+    await traceExporter.exportRun(finalState);
+  } catch {
+    return;
+  }
+};
+
 const wrapGraphWithTenantScoping = (
   compiledGraph: CompiledGraphLike,
-  hasCheckpointer: boolean
+  hasCheckpointer: boolean,
+  traceExporter: TraceExporter | null
 ): WrappedGraph => {
   const wrappedInvoke = async (
     input: Partial<InvestigationStateType>,
@@ -221,13 +242,17 @@ const wrapGraphWithTenantScoping = (
     const scopedConfig = buildScopedConfig(input, config, hasCheckpointer);
 
     try {
-      return (await compiledGraph.invoke(
+      const finalState = (await compiledGraph.invoke(
         input,
         scopedConfig
       )) as InvestigationStateType;
+      await exportCompletedRun(traceExporter, finalState);
+      return finalState;
     } catch (error) {
       if (isRecursionError(error)) {
-        return buildFailClosedState(input);
+        const failClosedState = buildFailClosedState(input);
+        await exportCompletedRun(traceExporter, failClosedState);
+        return failClosedState;
       }
       throw error;
     }
@@ -287,6 +312,11 @@ export const buildInvestigationGraph = (
     useCheckpointing = false,
   } = options;
 
+  const traceExporter =
+    options.traceExporter !== undefined
+      ? options.traceExporter
+      : createLangfuseExporterFromEnv();
+
   const planInvestigationNode = createPlanInvestigationNode(llmClient);
   const fetchTelemetryNode = createFetchTelemetryNode(telemetryClient);
   const synthesizeDiagnosisNode = createSynthesizeDiagnosisNode(llmClient);
@@ -325,7 +355,8 @@ export const buildInvestigationGraph = (
     const compiled = workflow.compile({ checkpointer });
     return wrapGraphWithTenantScoping(
       compiled as unknown as CompiledGraphLike,
-      true
+      true,
+      traceExporter
     );
   }
 
@@ -334,13 +365,15 @@ export const buildInvestigationGraph = (
     const compiled = workflow.compile({ checkpointer: memorySaver });
     return wrapGraphWithTenantScoping(
       compiled as unknown as CompiledGraphLike,
-      true
+      true,
+      traceExporter
     );
   }
 
   const compiled = workflow.compile();
   return wrapGraphWithTenantScoping(
     compiled as unknown as CompiledGraphLike,
-    false
+    false,
+    traceExporter
   );
 };
