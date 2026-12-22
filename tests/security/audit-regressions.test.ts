@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { MemorySaver } from "@langchain/langgraph";
 import { inputGuardrailNode } from "../../src/nodes/input-guardrail.js";
 import { outputGuardrailNode } from "../../src/nodes/output-guardrail.js";
@@ -685,14 +688,73 @@ describe("N02: Lockfile integrity", () => {
   it("reports 0 non-root entries missing resolved or integrity", () => {
     const output = execFileSync(
       process.execPath,
-      [
-        "-e",
-        `const fs=require("fs");const lock=JSON.parse(fs.readFileSync("package-lock.json","utf8"));const packages=lock.packages??{};const missing=Object.entries(packages).filter(([key,entry])=>key!==""&&entry?.link!==true&&(typeof entry?.resolved!=="string"||typeof entry?.integrity!=="string"));if(missing.length>0){console.error(missing.length);process.exit(1);}console.log("0");`,
-      ],
+      [resolve(process.cwd(), "scripts/check-lockfile-integrity.mjs")],
       { encoding: "utf8" }
     );
 
-    expect(output.trim()).toBe("0");
+    expect(output).toContain("0 invalid");
+  });
+});
+
+const writeTempLockfile = (packages: Record<string, unknown>): string => {
+  const dir = mkdtempSync(join(tmpdir(), "foggy-lockfile-"));
+  const lockfilePath = join(dir, "package-lock.json");
+  writeFileSync(
+    lockfilePath,
+    JSON.stringify({ name: "foggy", lockfileVersion: 3, packages })
+  );
+  return lockfilePath;
+};
+
+const runLockfileCheck = (lockfilePath: string): { ok: boolean; output: string } => {
+  try {
+    const output = execFileSync(
+      process.execPath,
+      [resolve(process.cwd(), "scripts/check-lockfile-integrity.mjs"), lockfilePath],
+      { encoding: "utf8" }
+    );
+    return { ok: true, output };
+  } catch (error) {
+    const failed = error as { stdout?: string; stderr?: string };
+    return { ok: false, output: `${failed.stdout ?? ""}${failed.stderr ?? ""}` };
+  }
+};
+
+describe("P04: Lockfile integrity tighten", () => {
+  it("rejects empty integrity, non-registry resolved, and link entries", () => {
+    const validRoot = { name: "foggy" };
+    const emptyIntegrityPath = writeTempLockfile({
+      "": validRoot,
+      "node_modules/example": {
+        resolved: "https://registry.npmjs.org/example/-/example-1.0.0.tgz",
+        integrity: "",
+      },
+    });
+    const nonRegistryPath = writeTempLockfile({
+      "": validRoot,
+      "node_modules/example": {
+        resolved: "https://example.com/example-1.0.0.tgz",
+        integrity: "sha512-abc",
+      },
+    });
+    const linkPath = writeTempLockfile({
+      "": validRoot,
+      "node_modules/example": {
+        link: true,
+        resolved: "https://registry.npmjs.org/example/-/example-1.0.0.tgz",
+        integrity: "sha512-abc",
+      },
+    });
+
+    try {
+      expect(runLockfileCheck(emptyIntegrityPath).ok).toBe(false);
+      expect(runLockfileCheck(nonRegistryPath).ok).toBe(false);
+      expect(runLockfileCheck(linkPath).ok).toBe(false);
+    } finally {
+      rmSync(emptyIntegrityPath, { force: true });
+      rmSync(nonRegistryPath, { force: true });
+      rmSync(linkPath, { force: true });
+    }
   });
 });
 
@@ -729,4 +791,135 @@ describe("N05: Trailing-dot hosts, embedded IPv6, and degraded redaction", () =>
     expect(summary).not.toContain("user@example.com");
     expect(result.degradedReason).not.toContain("xai-secretkey");
   });
+});
+
+const P01_LEAK_MARKERS = [
+  "victim@corp.com",
+  "fk_prod_secret123",
+  "admin@corp.com",
+] as const;
+
+const P01_STREAM_MODES: readonly unknown[] = [
+  "values",
+  "updates",
+  "debug",
+  ["values", "updates", "debug"],
+];
+
+const createP01HostileLlmClient = (): LlmClient => ({
+  complete: async (messages) => {
+    const system = messages.find((m) => m.role === "system")?.content ?? "";
+    if (system.includes("intent extraction")) {
+      return {
+        content: JSON.stringify({
+          route: "/checkout",
+          browser: "Safari",
+          metrics: ["error"],
+        }),
+        promptTokens: 8,
+        completionTokens: 8,
+      };
+    }
+
+    return {
+      content: JSON.stringify({
+        summary: "Contact victim@corp.com with fk_prod_secret123",
+        rootCauseHypotheses: ["Hallucinated leak"],
+        citations: ["fake-hallucinated-doc-id"],
+        recommendedPrompt: "Email admin@corp.com",
+      }),
+      promptTokens: 8,
+      completionTokens: 8,
+    };
+  },
+});
+
+const p01Input = {
+  threadId: "thread_p01_stream",
+  projectId: "proj_001",
+  sessionProjectId: "proj_001",
+  query: "Foggle, seeing issues with checkout on Safari",
+  timeWindow: {
+    fromDate: "2024-01-15T00:00:00Z",
+    toDate: "2024-01-15T23:59:59Z",
+  },
+};
+
+const drainStreamChunks = async (
+  stream: AsyncIterable<InvestigationStateType>
+): Promise<readonly InvestigationStateType[]> => {
+  const chunks: InvestigationStateType[] = [];
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+  }
+  return chunks;
+};
+
+const assertSafeBlockedChunks = (
+  chunks: readonly InvestigationStateType[]
+): void => {
+  expect(chunks.length).toBeGreaterThan(0);
+  for (const chunk of chunks) {
+    expect(chunk.diagnosis).toBeNull();
+    expect(chunk.guardrailStatus).toBe("blocked");
+    const serialized = JSON.stringify(chunk);
+    for (const marker of P01_LEAK_MARKERS) {
+      expect(serialized).not.toContain(marker);
+    }
+  }
+
+  const finalChunk = chunks[chunks.length - 1];
+  expect(finalChunk?.a2uiPayload).not.toBeNull();
+  expect(finalChunk?.a2uiPayload?.conformanceCard.status).toBe("error");
+};
+
+describe("P01: stream yields only post-guardrail final state", () => {
+  for (const useCheckpointer of [false, true]) {
+    for (const streamMode of P01_STREAM_MODES) {
+      const modeLabel = Array.isArray(streamMode)
+        ? streamMode.join("+")
+        : String(streamMode);
+      const checkpointLabel = useCheckpointer ? "with" : "without";
+
+      it(`does not leak hostile LLM output in ${modeLabel} mode ${checkpointLabel} checkpointer`, async () => {
+        const graph = buildInvestigationGraph({
+          llmClient: createP01HostileLlmClient(),
+          telemetryClient: createFixtureTelemetryClient(),
+          ...(useCheckpointer ? { checkpointer: new MemorySaver() } : {}),
+        });
+
+        const chunks = await drainStreamChunks(
+          graph.stream(p01Input, {
+            configurable: { thread_id: p01Input.threadId },
+            streamMode,
+          })
+        );
+
+        assertSafeBlockedChunks(chunks);
+      });
+    }
+  }
+});
+
+describe("P02: stream fail-closes on low recursionLimit", () => {
+  for (const useCheckpointer of [false, true]) {
+    const checkpointLabel = useCheckpointer ? "with" : "without";
+
+    it(`does not throw GraphRecursionError ${checkpointLabel} checkpointer`, async () => {
+      const graph = buildInvestigationGraph({
+        llmClient: createP01HostileLlmClient(),
+        telemetryClient: createFixtureTelemetryClient(),
+        ...(useCheckpointer ? { checkpointer: new MemorySaver() } : {}),
+      });
+
+      const chunks = await drainStreamChunks(
+        graph.stream(p01Input, {
+          configurable: { thread_id: p01Input.threadId },
+          recursionLimit: 3,
+        })
+      );
+
+      assertSafeBlockedChunks(chunks);
+    });
+  }
 });

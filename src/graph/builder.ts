@@ -70,10 +70,6 @@ interface CompiledGraphLike {
   readonly getState: (config: InvokeConfig) => Promise<{
     readonly values: InvestigationStateType;
   }>;
-  readonly stream: (
-    input: Partial<InvestigationStateType>,
-    config?: InvokeConfig
-  ) => unknown;
 }
 
 interface WrappedGraph {
@@ -89,7 +85,7 @@ interface WrappedGraph {
   readonly stream: (
     input: Partial<InvestigationStateType>,
     config?: InvokeConfig
-  ) => unknown;
+  ) => AsyncIterable<InvestigationStateType>;
 }
 
 const readSessionProjectId = (
@@ -136,14 +132,28 @@ const scopeThreadId = (
   );
 };
 
+const resolveRecursionLimit = (requested: number | undefined): number =>
+  requested === undefined
+    ? GRAPH_RECURSION_LIMIT
+    : Math.max(GRAPH_RECURSION_LIMIT, requested);
+
+const omitStreamMode = (config: InvokeConfig | undefined): InvokeConfig =>
+  config === undefined
+    ? {}
+    : Object.fromEntries(
+        Object.entries(config).filter(([key]) => key !== "streamMode")
+      );
+
 const buildScopedConfig = (
   input: Partial<InvestigationStateType> | undefined,
   config: InvokeConfig | undefined,
   hasCheckpointer: boolean
 ): InvokeConfig => {
-  const rawThreadId = config?.configurable?.thread_id ?? input?.threadId ?? "";
+  const invokeConfig = omitStreamMode(config);
+  const rawThreadId =
+    invokeConfig.configurable?.thread_id ?? input?.threadId ?? "";
   const sessionProjectId = requireSessionProjectId(
-    readSessionProjectId(input, config)
+    readSessionProjectId(input, invokeConfig)
   );
   const scopedThreadId = scopeThreadId(
     rawThreadId,
@@ -152,13 +162,13 @@ const buildScopedConfig = (
   );
 
   return {
-    ...config,
+    ...invokeConfig,
     configurable: {
-      ...config?.configurable,
+      ...invokeConfig.configurable,
       thread_id: scopedThreadId,
       session_project_id: sessionProjectId,
     },
-    recursionLimit: config?.recursionLimit ?? GRAPH_RECURSION_LIMIT,
+    recursionLimit: resolveRecursionLimit(invokeConfig.recursionLimit),
   };
 };
 
@@ -249,9 +259,15 @@ const wrapGraphWithTenantScoping = (
   const wrappedStream = (
     input: Partial<InvestigationStateType>,
     config?: InvokeConfig
-  ): unknown => {
-    const scopedConfig = buildScopedConfig(input, config, hasCheckpointer);
-    return compiledGraph.stream(input, scopedConfig);
+  ): AsyncIterable<InvestigationStateType> => {
+    buildScopedConfig(input, config, hasCheckpointer);
+
+    return {
+      async *[Symbol.asyncIterator]() {
+        const finalState = await wrappedInvoke(input, config);
+        yield finalState;
+      },
+    };
   };
 
   return {
