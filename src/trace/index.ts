@@ -1,5 +1,23 @@
 import type { TraceEvent } from "../types/diagnosis.js";
 
+export {
+  DEFAULT_LANGFUSE_BASE_URL,
+  DEFAULT_LANGFUSE_TIMEOUT_MS,
+  readLangfuseConfig,
+  redactForTelemetry,
+  buildLangfuseIngestionBatch,
+  createLangfuseExporter,
+  createLangfuseExporterFromEnv,
+} from "./langfuse-exporter.js";
+export type {
+  LangfuseConfig,
+  LangfuseExporterOptions,
+  TraceExporter,
+  TraceExportResult,
+  TraceExportSuccess,
+  TraceExportFailure,
+} from "./langfuse-exporter.js";
+
 export interface TraceContext {
   readonly traceId: string;
   readonly threadId: string;

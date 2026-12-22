@@ -20,6 +20,8 @@ export default [
         ...globals.node,
         fetch: "readonly",
         URLSearchParams: "readonly",
+        NodeJS: "readonly",
+        RequestInit: "readonly",
       },
     },
     plugins: {
