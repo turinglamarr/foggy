@@ -1,0 +1,46 @@
+{
+  "name": "foggy",
+  "version": "0.1.0",
+  "description": "Foggle closed-loop LangGraph.js investigation agent example",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "eval": "tsx eval/index.ts",
+    "demo": "tsx demo/index.ts"
+  },
+  "keywords": [
+    "langgraph",
+    "langchain",
+    "investigation",
+    "agent",
+    "foggle",
+    "a2ui"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@langchain/core": "^1.5.7",
+    "@langchain/langgraph": "^1.8.2",
+    "@langchain/langgraph-checkpoint-sqlite": "^1.1.1",
+    "better-sqlite3": "^11.7.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.10.2",
+    "@typescript-eslint/eslint-plugin": "^8.18.1",
+    "@typescript-eslint/parser": "^8.18.1",
+    "eslint": "^9.17.0",
+    "globals": "^17.15.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
