@@ -7,6 +7,8 @@ export const MAX_STEPS = 8;
 
 export const MAX_RETRY_ATTEMPTS = 3;
 
+export const MAX_TELEMETRY_RETRIES = 2;
+
 export const MAX_SYNTHESIS_ATTEMPTS = 2;
 
 export const RAG_TOP_K = 4;

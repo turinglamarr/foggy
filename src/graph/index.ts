@@ -1,2 +1,6 @@
-export { buildInvestigationGraph } from "./builder.js";
-export type { GraphBuilderOptions } from "./builder.js";
+export {
+  buildInvestigationGraph,
+  buildCheckpointConfig,
+  validateInvokeOptions,
+} from "./builder.js";
+export type { GraphBuilderOptions, InvokeOptions } from "./builder.js";

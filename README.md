@@ -13,7 +13,6 @@ flowchart TD
     
     PI --> FT[fetch_telemetry]
     
-    FT -->|retry| FT
     FT -->|success| DA[detect_anomalies]
     FT -->|exhausted| DR[degraded_report]
     
@@ -118,6 +117,7 @@ The investigation state uses LangGraph's Annotation system with explicit reducer
 | threadId | string | Unique conversation thread identifier |
 | projectId | string | Target project for telemetry queries |
 | sessionProjectId | string | Session-scoped project (must match projectId) |
+| ownerProjectId | string | Immutable checkpoint owner, set on first successful input guardrail |
 | query | string | Natural language investigation query |
 | timeWindow | TimeWindow | Date range for telemetry lookup |
 | intent | Intent | Extracted route, browser, and metric types |
@@ -135,7 +135,7 @@ The investigation state uses LangGraph's Annotation system with explicit reducer
 ### Deterministic Nodes
 
 1. **input_guardrail**: Validates projectId matches session, redacts PII, blocks injection attempts, enforces step limit
-2. **fetch_telemetry**: Retrieves rollup data with automatic retry (up to 3 attempts)
+2. **fetch_telemetry**: Retrieves rollup data with bounded in-node retry (up to 2 retries) so a single run stays within MAX_STEPS (8). Checkpoint keys are tenant-scoped as `${sessionProjectId}:${threadId}` via MemorySaver.
 3. **detect_anomalies**: Computes error rate spikes, INP/LCP regressions, conversion drops
 4. **retrieve_runbooks**: Hybrid BM25 + TF-IDF search over curated markdown corpus
 5. **output_guardrail**: Validates diagnosis schema, verifies citations exist, checks numeric grounding

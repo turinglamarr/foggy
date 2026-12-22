@@ -1,7 +1,7 @@
 import type { InvestigationStateType } from "../types/state.js";
 import { DiagnosisSchema } from "../types/diagnosis.js";
 import { createTraceEvent, generateTraceId } from "../trace/index.js";
-import { MAX_SYNTHESIS_ATTEMPTS } from "../config.js";
+import { MAX_STEPS, MAX_SYNTHESIS_ATTEMPTS } from "../config.js";
 import { containsSecret } from "../security/index.js";
 
 interface ValidationResult {
@@ -246,6 +246,10 @@ export const outputGuardrailRouting = (
   state: InvestigationStateType
 ): "synthesize_diagnosis" | "format_a2ui_cards" => {
   if (state.guardrailStatus === "passed") {
+    return "format_a2ui_cards";
+  }
+
+  if (state.stepCount >= MAX_STEPS) {
     return "format_a2ui_cards";
   }
 

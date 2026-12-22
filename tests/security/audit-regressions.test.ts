@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { MemorySaver } from "@langchain/langgraph";
 import { inputGuardrailNode } from "../../src/nodes/input-guardrail.js";
 import { outputGuardrailNode } from "../../src/nodes/output-guardrail.js";
 import { formatA2uiCardsNode } from "../../src/nodes/format-a2ui-cards.js";
@@ -6,6 +7,9 @@ import { createBM25Index } from "../../src/rag/bm25.js";
 import { createTfidfIndex } from "../../src/rag/tfidf.js";
 import { validateHttpsUrl } from "../../src/security/url-validation.js";
 import { validateThreadId } from "../../src/security/thread-validation.js";
+import { buildInvestigationGraph } from "../../src/graph/index.js";
+import { createMockLlmClient } from "../../src/llm/index.js";
+import { createFixtureTelemetryClient } from "../../src/telemetry/index.js";
 import type { InvestigationStateType } from "../../src/types/state.js";
 
 const createBaseState = (
@@ -139,6 +143,57 @@ describe("F03: Tenant-Scoped Checkpoints & Owner Mismatch", () => {
     expect(result.anomalies).toEqual([]);
     expect(result.rollups).toEqual([]);
   });
+
+  it("isolates Tenant B from Tenant A checkpoint state on a shared threadId", async () => {
+    const checkpointer = new MemorySaver();
+    const llmClient = createMockLlmClient();
+    const telemetryClient = createFixtureTelemetryClient();
+
+    const graph = buildInvestigationGraph({
+      llmClient,
+      telemetryClient,
+      checkpointer,
+    });
+
+    const tenantA = await graph.invoke(
+      {
+        threadId: "thread_shared",
+        projectId: "proj_tenant_A",
+        sessionProjectId: "proj_tenant_A",
+        query: "Foggle, seeing issues with checkout on Safari",
+        timeWindow: {
+          fromDate: "2024-01-15T00:00:00Z",
+          toDate: "2024-01-15T23:59:59Z",
+        },
+      },
+      { configurable: { thread_id: "thread_shared" } }
+    );
+
+    const tenantB = await graph.invoke(
+      {
+        threadId: "thread_shared",
+        projectId: "proj_tenant_B",
+        sessionProjectId: "proj_tenant_B",
+        query: "Show homepage vitals",
+        timeWindow: {
+          fromDate: "2024-01-15T00:00:00Z",
+          toDate: "2024-01-15T23:59:59Z",
+        },
+      },
+      { configurable: { thread_id: "thread_shared" } }
+    );
+
+    expect(tenantA.a2uiPayload).not.toBeNull();
+    expect(tenantB.a2uiPayload).not.toBeNull();
+    expect(tenantB.a2uiPayload?.aiHelperCard.diagnosisSummary).not.toBe(
+      tenantA.a2uiPayload?.aiHelperCard.diagnosisSummary
+    );
+    expect(tenantB.trace.some((t) => t.projectId === "proj_tenant_A")).toBe(
+      false
+    );
+    expect(tenantB.projectId).toBe("proj_tenant_B");
+    expect(tenantB.sessionProjectId).toBe("proj_tenant_B");
+  });
 });
 
 describe("F05: SSRF Prevention", () => {
@@ -266,6 +321,36 @@ describe("F08: MAX_STEPS = 8 Enforcement", () => {
     const result = inputGuardrailNode(state);
 
     expect(result.guardrailStatus).toBe("pending");
+  });
+
+  it("recovers from 2 transient 503s with stepCount <= 8", async () => {
+    const llmClient = createMockLlmClient();
+    const telemetryClient = createFixtureTelemetryClient({ failCount: 2 });
+
+    const graph = buildInvestigationGraph({
+      llmClient,
+      telemetryClient,
+    });
+
+    const res = await graph.invoke(
+      {
+        threadId: "thread_retry_cap",
+        projectId: "proj_001",
+        sessionProjectId: "proj_001",
+        query: "Foggle, seeing issues with checkout on Safari",
+        timeWindow: {
+          fromDate: "2024-01-15T00:00:00Z",
+          toDate: "2024-01-15T23:59:59Z",
+        },
+      },
+      { configurable: { thread_id: "thread_retry_cap" } }
+    );
+
+    expect(res.stepCount).toBeLessThanOrEqual(8);
+    expect(res.degraded).toBe(false);
+    expect(res.guardrailStatus).toBe("passed");
+    expect(res.anomalies.length).toBeGreaterThan(0);
+    expect(res.a2uiPayload).not.toBeNull();
   });
 });
 

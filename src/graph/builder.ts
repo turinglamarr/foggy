@@ -1,7 +1,7 @@
 import { StateGraph, END } from "@langchain/langgraph";
 import { MemorySaver } from "@langchain/langgraph";
 import type { BaseCheckpointSaver } from "@langchain/langgraph-checkpoint";
-import { InvestigationState } from "../types/state.js";
+import { InvestigationState, type InvestigationStateType } from "../types/state.js";
 import type { LlmClient } from "../llm/types.js";
 import type { TelemetryClient } from "../telemetry/types.js";
 import {
@@ -51,8 +51,149 @@ export const buildCheckpointConfig = (options: InvokeOptions) => ({
   recursionLimit: MAX_STEPS + 1,
 });
 
-export const buildInvestigationGraph = (options: GraphBuilderOptions) => {
-  const { llmClient, telemetryClient, checkpointer, useCheckpointing = false } = options;
+interface InvokeConfig {
+  readonly configurable?: {
+    readonly thread_id?: string;
+    readonly session_project_id?: string;
+    readonly [key: string]: unknown;
+  };
+  readonly recursionLimit?: number;
+  readonly [key: string]: unknown;
+}
+
+interface CompiledGraphLike {
+  readonly invoke: (
+    input: Partial<InvestigationStateType>,
+    config?: InvokeConfig
+  ) => Promise<unknown>;
+  readonly getState: (config: InvokeConfig) => Promise<{
+    readonly values: InvestigationStateType;
+  }>;
+  readonly stream: CompiledGraphLikeStream;
+}
+
+type CompiledGraphLikeStream = (
+  input: Partial<InvestigationStateType>,
+  config?: InvokeConfig
+) => unknown;
+
+interface WrappedGraph {
+  readonly invoke: (
+    input: Partial<InvestigationStateType>,
+    config?: InvokeConfig
+  ) => Promise<InvestigationStateType>;
+  readonly getState: CompiledGraphLike["getState"];
+  readonly stream: CompiledGraphLike["stream"];
+}
+
+const readSessionProjectId = (
+  input: Partial<InvestigationStateType> | undefined,
+  config: InvokeConfig | undefined
+): string => {
+  const fromInput = input?.sessionProjectId ?? "";
+  if (fromInput.trim().length > 0) {
+    return fromInput;
+  }
+
+  const fromConfig = config?.configurable?.session_project_id;
+  return typeof fromConfig === "string" ? fromConfig : "";
+};
+
+const scopeThreadId = (
+  rawThreadId: string,
+  sessionProjectId: string,
+  hasCheckpointer: boolean
+): string => {
+  const threadValidation = validateThreadId(rawThreadId);
+  if (!threadValidation.valid) {
+    throw new Error(`Invalid thread ID: ${threadValidation.error}`);
+  }
+
+  if (!hasCheckpointer) {
+    return rawThreadId;
+  }
+
+  if (sessionProjectId.trim().length === 0) {
+    throw new Error("Session project ID cannot be empty");
+  }
+
+  return buildCheckpointKey(sessionProjectId, rawThreadId);
+};
+
+const wrapGraphWithTenantScoping = (
+  compiledGraph: CompiledGraphLike,
+  hasCheckpointer: boolean
+): WrappedGraph => {
+  const threadSessions = new Map<string, string>();
+
+  const wrappedInvoke = async (
+    input: Partial<InvestigationStateType>,
+    config?: InvokeConfig
+  ): Promise<InvestigationStateType> => {
+    const rawThreadId = config?.configurable?.thread_id ?? input.threadId ?? "";
+    const sessionProjectId = readSessionProjectId(input, config);
+    const scopedThreadId = scopeThreadId(
+      rawThreadId,
+      sessionProjectId,
+      hasCheckpointer
+    );
+
+    if (hasCheckpointer) {
+      threadSessions.set(rawThreadId, sessionProjectId);
+    }
+
+    const scopedConfig: InvokeConfig = {
+      ...config,
+      configurable: {
+        ...config?.configurable,
+        thread_id: scopedThreadId,
+      },
+      recursionLimit: config?.recursionLimit ?? MAX_STEPS + 1,
+    };
+
+    return compiledGraph.invoke(
+      input,
+      scopedConfig
+    ) as Promise<InvestigationStateType>;
+  };
+
+  const wrappedGetState: CompiledGraphLike["getState"] = ((
+    config: InvokeConfig
+  ) => {
+    const rawThreadId = config.configurable?.thread_id ?? "";
+    const sessionProjectId =
+      readSessionProjectId(undefined, config) ||
+      threadSessions.get(rawThreadId) ||
+      "";
+    const scopedThreadId = hasCheckpointer
+      ? scopeThreadId(rawThreadId, sessionProjectId, true)
+      : rawThreadId;
+
+    return compiledGraph.getState({
+      ...config,
+      configurable: {
+        ...config.configurable,
+        thread_id: scopedThreadId,
+      },
+    });
+  }) as CompiledGraphLike["getState"];
+
+  return {
+    invoke: wrappedInvoke,
+    getState: wrappedGetState,
+    stream: (input, config) => compiledGraph.stream(input, config),
+  };
+};
+
+export const buildInvestigationGraph = (
+  options: GraphBuilderOptions
+): WrappedGraph => {
+  const {
+    llmClient,
+    telemetryClient,
+    checkpointer,
+    useCheckpointing = false,
+  } = options;
 
   const planInvestigationNode = createPlanInvestigationNode(llmClient);
   const fetchTelemetryNode = createFetchTelemetryNode(telemetryClient);
@@ -75,7 +216,6 @@ export const buildInvestigationGraph = (options: GraphBuilderOptions) => {
     ])
     .addEdge("plan_investigation", "fetch_telemetry")
     .addConditionalEdges("fetch_telemetry", fetchTelemetryRouting, [
-      "fetch_telemetry",
       "detect_anomalies",
       "degraded_report",
     ])
@@ -90,13 +230,25 @@ export const buildInvestigationGraph = (options: GraphBuilderOptions) => {
     .addEdge("format_a2ui_cards", END);
 
   if (checkpointer !== undefined) {
-    return workflow.compile({ checkpointer });
+    const compiled = workflow.compile({ checkpointer });
+    return wrapGraphWithTenantScoping(
+      compiled as unknown as CompiledGraphLike,
+      true
+    );
   }
 
   if (useCheckpointing) {
     const memorySaver = new MemorySaver();
-    return workflow.compile({ checkpointer: memorySaver });
+    const compiled = workflow.compile({ checkpointer: memorySaver });
+    return wrapGraphWithTenantScoping(
+      compiled as unknown as CompiledGraphLike,
+      true
+    );
   }
 
-  return workflow.compile();
+  const compiled = workflow.compile();
+  return wrapGraphWithTenantScoping(
+    compiled as unknown as CompiledGraphLike,
+    false
+  );
 };
