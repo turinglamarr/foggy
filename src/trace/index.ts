@@ -5,6 +5,7 @@ export {
   DEFAULT_LANGFUSE_TIMEOUT_MS,
   readLangfuseConfig,
   redactForTelemetry,
+  categorizeGuardrailViolation,
   buildLangfuseIngestionBatch,
   createLangfuseExporter,
   createLangfuseExporterFromEnv,

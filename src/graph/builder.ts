@@ -149,6 +149,13 @@ const omitStreamMode = (config: InvokeConfig | undefined): InvokeConfig =>
         Object.entries(config).filter(([key]) => key !== "streamMode")
       );
 
+const omitCallerTrace = (
+  input: Partial<InvestigationStateType>
+): Partial<InvestigationStateType> =>
+  Object.fromEntries(
+    Object.entries(input).filter(([key]) => key !== "trace")
+  ) as Partial<InvestigationStateType>;
+
 const buildScopedConfig = (
   input: Partial<InvestigationStateType> | undefined,
   config: InvokeConfig | undefined,
@@ -239,18 +246,19 @@ const wrapGraphWithTenantScoping = (
     input: Partial<InvestigationStateType>,
     config?: InvokeConfig
   ): Promise<InvestigationStateType> => {
-    const scopedConfig = buildScopedConfig(input, config, hasCheckpointer);
+    const safeInput = omitCallerTrace(input);
+    const scopedConfig = buildScopedConfig(safeInput, config, hasCheckpointer);
 
     try {
       const finalState = (await compiledGraph.invoke(
-        input,
+        safeInput,
         scopedConfig
       )) as InvestigationStateType;
       await exportCompletedRun(traceExporter, finalState);
       return finalState;
     } catch (error) {
       if (isRecursionError(error)) {
-        const failClosedState = buildFailClosedState(input);
+        const failClosedState = buildFailClosedState(safeInput);
         await exportCompletedRun(traceExporter, failClosedState);
         return failClosedState;
       }

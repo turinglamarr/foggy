@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildLangfuseIngestionBatch,
+  categorizeGuardrailViolation,
   createLangfuseExporter,
   createLangfuseExporterFromEnv,
   readLangfuseConfig,
@@ -8,8 +9,10 @@ import {
 } from "../../src/trace/index.js";
 import { buildInvestigationGraph } from "../../src/graph/index.js";
 import { createMockLlmClient } from "../../src/llm/index.js";
+import type { LlmClient } from "../../src/llm/index.js";
 import { createFixtureTelemetryClient } from "../../src/telemetry/index.js";
 import type { InvestigationStateType } from "../../src/types/state.js";
+import type { TraceEvent } from "../../src/types/diagnosis.js";
 
 const PUBLIC_KEY = "pk-lf-test-public";
 const SECRET_KEY = "sk-lf-test-secret-do-not-leak";
@@ -286,7 +289,7 @@ describe("Langfuse enabled export", () => {
 
     const traceCreate = payload.batch.find((event) => event.type === "trace-create");
     expect(traceCreate).toBeDefined();
-    expect(traceCreate?.body["sessionId"]).toBe("thread_langfuse");
+    expect(traceCreate?.body["sessionId"]).toBe("proj_001:thread_langfuse");
     expect(traceCreate?.body["tags"]).toEqual(["proj_001", "passed"]);
     expect(traceCreate?.body["metadata"]).toEqual({
       sessionProjectId: "proj_001",
@@ -447,7 +450,7 @@ describe("Langfuse fail-safe export", () => {
     if (result.exported) {
       throw new Error("expected export failure");
     }
-    expect(result.reason.toLowerCase()).toContain("abort");
+    expect(result.reason.toLowerCase()).toMatch(/abort|timed out/);
     expect(result.reason).not.toContain(SECRET_KEY);
   });
 
@@ -499,5 +502,497 @@ describe("Langfuse fail-safe export", () => {
     expect(result.guardrailStatus).toBe("passed");
     expect(result.a2uiPayload).not.toBeNull();
     expect(JSON.stringify(result)).not.toContain(SECRET_KEY);
+  });
+});
+
+const L02_PUBLIC_KEY = "pk-lf-1111aaaa-public";
+const L02_UUID_PUBLIC_KEY = "pk-lf-12345678-1234-1234-1234-123456789abc";
+const L02_SECRET_KEY = "sk-lf-2222bbbb";
+const L02_BASIC_TOKEN = Buffer.from(
+  `${L02_PUBLIC_KEY}:${L02_SECRET_KEY}`,
+  "utf8"
+).toString("base64");
+const L02_BASIC_BLOB = `Basic ${L02_BASIC_TOKEN}`;
+
+const SAFE_VIOLATION_CATEGORIES = new Set([
+  "hallucinated_citation",
+  "ungrounded_numeric",
+  "pii_or_secret",
+  "prompt_injection",
+  "tenant_mismatch",
+  "step_limit",
+  "schema_invalid",
+  "guardrail_violation",
+]);
+
+const createOkFetch = (): ReturnType<typeof vi.fn> =>
+  vi.fn().mockResolvedValue({
+    ok: true,
+    status: 207,
+  });
+
+const createExporterWithFetch = (
+  fetchImpl: ReturnType<typeof vi.fn>,
+  overrides: {
+    readonly publicKey?: string;
+    readonly secretKey?: string;
+    readonly timeoutMs?: number;
+  } = {}
+) =>
+  createLangfuseExporter({
+    publicKey: overrides.publicKey ?? PUBLIC_KEY,
+    secretKey: overrides.secretKey ?? SECRET_KEY,
+    baseUrl: "https://cloud.langfuse.com",
+    fetchImpl: fetchImpl as unknown as typeof fetch,
+    ...(overrides.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: overrides.timeoutMs }),
+  });
+
+const readTraceCreate = (
+  fetchImpl: ReturnType<typeof vi.fn>
+): Record<string, unknown> => {
+  const payload = parsePostedBatch(fetchImpl) as {
+    batch: readonly {
+      type: string;
+      body: Record<string, unknown>;
+    }[];
+  };
+  const traceCreate = payload.batch.find((event) => event.type === "trace-create");
+  if (traceCreate === undefined) {
+    throw new Error("expected trace-create event");
+  }
+  return traceCreate.body;
+};
+
+const serializedPostedBody = (fetchImpl: ReturnType<typeof vi.fn>): string =>
+  JSON.stringify(parsePostedBatch(fetchImpl));
+
+const injectedTraceEvent = (
+  secrets: string
+): TraceEvent => ({
+  traceId: `tr_injected_${L02_SECRET_KEY}`,
+  threadId: "thread_injected",
+  projectId: "proj_001",
+  node: "injected_smuggle",
+  durationMs: 1,
+  promptTokens: 0,
+  completionTokens: 0,
+  retryAttempt: 0,
+  status: "error",
+  error: secrets,
+  timestamp: "2024-01-15T00:00:00.000Z",
+});
+
+const createHostileCitationLlmClient = (): LlmClient => ({
+  complete: async (messages) => {
+    const system = messages.find((message) => message.role === "system")?.content ?? "";
+    if (system.includes("intent extraction")) {
+      return {
+        content: JSON.stringify({
+          route: "/checkout",
+          browser: "Safari",
+          metrics: ["error", "vital"],
+        }),
+        promptTokens: 8,
+        completionTokens: 8,
+      };
+    }
+
+    return {
+      content: JSON.stringify({
+        summary: "Checkout failed at an ungrounded 97% rate",
+        rootCauseHypotheses: ["Hallucinated 97% claim"],
+        citations: ["fake-hallucinated-doc-id"],
+        recommendedPrompt: "Show the 97% figure again",
+      }),
+      promptTokens: 8,
+      completionTokens: 8,
+    };
+  },
+});
+
+const invokeWithExporter = async (options: {
+  readonly exporter: ReturnType<typeof createLangfuseExporter>;
+  readonly llmClient?: LlmClient;
+  readonly threadId: string;
+  readonly projectId?: string;
+  readonly sessionProjectId?: string;
+  readonly query?: string;
+  readonly trace?: readonly TraceEvent[];
+}) => {
+  const sessionProjectId = options.sessionProjectId ?? "proj_001";
+  const graph = buildInvestigationGraph({
+    llmClient: options.llmClient ?? createMockLlmClient(),
+    telemetryClient: createFixtureTelemetryClient(),
+    traceExporter: options.exporter,
+  });
+
+  return graph.invoke(
+    {
+      threadId: options.threadId,
+      projectId: options.projectId ?? sessionProjectId,
+      sessionProjectId,
+      query: options.query ?? "Foggle, seeing issues with checkout on Safari",
+      timeWindow: {
+        fromDate: "2024-01-15T00:00:00Z",
+        toDate: "2024-01-15T23:59:59Z",
+      },
+      ...(options.trace === undefined ? {} : { trace: options.trace }),
+    },
+    { configurable: { thread_id: options.threadId } }
+  );
+};
+
+describe("NISTY Pass 1 Langfuse findings", () => {
+  it("L01 redacts tenant-scoped sessionId when threadId contains email or token", async () => {
+    const emailFetch = createOkFetch();
+    const emailExporter = createExporterWithFetch(emailFetch);
+    await emailExporter.exportRun(
+      createBaseState({
+        threadId: "sess-for-victim@corp.com",
+        sessionProjectId: "proj_001",
+      })
+    );
+    const emailSessionId = String(readTraceCreate(emailFetch)["sessionId"]);
+    expect(emailSessionId.startsWith("proj_001:")).toBe(true);
+    expect(emailSessionId).not.toContain("victim@corp.com");
+    expect(emailSessionId).not.toContain("sess-for-victim@corp.com");
+
+    const tokenFetch = createOkFetch();
+    const tokenExporter = createExporterWithFetch(tokenFetch);
+    await tokenExporter.exportRun(
+      createBaseState({
+        threadId: "tok_fk_prod_secret123",
+        sessionProjectId: "proj_001",
+      })
+    );
+    const tokenSessionId = String(readTraceCreate(tokenFetch)["sessionId"]);
+    expect(tokenSessionId.startsWith("proj_001:")).toBe(true);
+    expect(tokenSessionId).not.toContain("tok_fk_prod_secret123");
+    expect(tokenSessionId).not.toContain("fk_prod_secret123");
+  });
+
+  it("L01 redacts tags when sessionProjectId contains a secret or email", async () => {
+    const fetchImpl = createOkFetch();
+    const exporter = createExporterWithFetch(fetchImpl);
+    await exporter.exportRun(
+      createBaseState({
+        sessionProjectId: "proj_ops@example.com_fk_tag_secret_a2ui",
+      })
+    );
+
+    const tags = readTraceCreate(fetchImpl)["tags"] as readonly string[];
+    const serializedTags = JSON.stringify(tags);
+    expect(serializedTags).not.toContain("ops@example.com");
+    expect(serializedTags).not.toContain("fk_tag_secret_a2ui");
+    expect(tags[1]).toBe("passed");
+  });
+
+  it("L01 strips caller-supplied input.trace and never exports injected secrets", async () => {
+    const injectedSecrets = `${SECRET_KEY} ${PUBLIC_KEY} ${L02_BASIC_BLOB} ${L02_BASIC_TOKEN}`;
+    const injected = injectedTraceEvent(injectedSecrets);
+
+    const passedFetch = createOkFetch();
+    const passedExporter = createExporterWithFetch(passedFetch);
+    const passed = await invokeWithExporter({
+      exporter: passedExporter,
+      threadId: "thread_inject_passed",
+      trace: [injected],
+    });
+    expect(passed.guardrailStatus).toBe("passed");
+    expect(passed.trace.some((event) => event.node === "injected_smuggle")).toBe(
+      false
+    );
+    expect(JSON.stringify(passed.trace)).not.toContain(SECRET_KEY);
+    expect(JSON.stringify(passed.trace)).not.toContain(PUBLIC_KEY);
+    const passedBody = serializedPostedBody(passedFetch);
+    expect(passedBody).not.toContain("injected_smuggle");
+    expect(passedBody).not.toContain(SECRET_KEY);
+    expect(passedBody).not.toContain(PUBLIC_KEY);
+    expect(passedBody).not.toContain(L02_BASIC_TOKEN);
+    expect(passedBody).not.toContain("tr_injected_");
+
+    const blockedFetch = createOkFetch();
+    const blockedExporter = createExporterWithFetch(blockedFetch);
+    const blocked = await invokeWithExporter({
+      exporter: blockedExporter,
+      threadId: "thread_inject_blocked",
+      projectId: "proj_other",
+      sessionProjectId: "proj_001",
+      trace: [injected],
+    });
+    expect(blocked.guardrailStatus).toBe("blocked");
+    expect(blocked.trace.some((event) => event.node === "injected_smuggle")).toBe(
+      false
+    );
+    const blockedBody = serializedPostedBody(blockedFetch);
+    expect(blockedBody).not.toContain("injected_smuggle");
+    expect(blockedBody).not.toContain(SECRET_KEY);
+    expect(blockedBody).not.toContain(PUBLIC_KEY);
+    expect(blockedBody).not.toContain(L02_BASIC_TOKEN);
+  });
+
+  it("L01 redacts object keys that contain secrets", () => {
+    const redacted = redactForTelemetry({
+      fk_field_secret_a2uikey: "safe-value",
+      nested: { "pk-lf-key-in-object-name": "ok" },
+    }) as Record<string, unknown>;
+
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain("fk_field_secret_a2uikey");
+    expect(serialized).not.toContain("pk-lf-key-in-object-name");
+    expect(Object.keys(redacted).some((key) => key.includes("fk_field"))).toBe(
+      false
+    );
+  });
+
+  it("L01 drops unknown trace nodes and replaces invalid traceIds", () => {
+    const batch = buildLangfuseIngestionBatch(
+      createBaseState({
+        trace: [
+          {
+            traceId: "not-a-valid-trace",
+            threadId: "thread_langfuse",
+            projectId: "proj_001",
+            node: "input_guardrail",
+            durationMs: 1,
+            promptTokens: 0,
+            completionTokens: 0,
+            retryAttempt: 0,
+            status: "success",
+            timestamp: "2024-01-15T00:00:00.000Z",
+          },
+          {
+            traceId: "not-a-valid-trace",
+            threadId: "thread_langfuse",
+            projectId: "proj_001",
+            node: "injected_smuggle",
+            durationMs: 1,
+            promptTokens: 0,
+            completionTokens: 0,
+            retryAttempt: 0,
+            status: "error",
+            error: SECRET_KEY,
+            timestamp: "2024-01-15T00:00:00.000Z",
+          },
+        ],
+      })
+    );
+
+    const spans = batch.filter((event) => event.type === "span-create");
+    expect(spans).toHaveLength(1);
+    expect(spans[0]?.body["name"]).toBe("input_guardrail");
+    expect(String(batch[0]?.body["id"])).toMatch(/^tr_[A-Za-z0-9_-]+$/);
+    expect(JSON.stringify(batch)).not.toContain("injected_smuggle");
+    expect(JSON.stringify(batch)).not.toContain("not-a-valid-trace");
+  });
+
+  it("L02 redacts Langfuse keys, Basic blobs, and bare base64 from every exported field", async () => {
+    const fetchImpl = createOkFetch();
+    const exporter = createExporterWithFetch(fetchImpl, {
+      publicKey: L02_PUBLIC_KEY,
+      secretKey: L02_SECRET_KEY,
+    });
+    const leak = [
+      L02_PUBLIC_KEY,
+      L02_UUID_PUBLIC_KEY,
+      L02_SECRET_KEY,
+      L02_BASIC_BLOB,
+      L02_BASIC_TOKEN,
+    ].join(" ");
+
+    await exporter.exportRun(
+      createBaseState({
+        threadId: `sess-${L02_SECRET_KEY}`,
+        sessionProjectId: `proj_${L02_PUBLIC_KEY}`,
+        query: `Investigate ${leak}`,
+        guardrailStatus: "blocked",
+        guardrailViolations: [
+          `Hallucinated citations detected: ${leak}`,
+          `Ungrounded numeric claims: ${L02_BASIC_TOKEN}`,
+        ],
+        diagnosis: {
+          summary: leak,
+          rootCauseHypotheses: [leak],
+          citations: [L02_PUBLIC_KEY],
+          recommendedPrompt: leak,
+        },
+        trace: [
+          {
+            traceId: "tr_langfuse_001",
+            threadId: `sess-${L02_SECRET_KEY}`,
+            projectId: "proj_001",
+            node: "output_guardrail",
+            durationMs: 3,
+            promptTokens: 0,
+            completionTokens: 0,
+            retryAttempt: 0,
+            status: "error",
+            error: leak,
+            timestamp: "2024-01-15T00:00:00.000Z",
+          },
+        ],
+      })
+    );
+
+    const serialized = serializedPostedBody(fetchImpl);
+    expect(serialized).not.toContain(L02_PUBLIC_KEY);
+    expect(serialized).not.toContain(L02_UUID_PUBLIC_KEY);
+    expect(serialized).not.toContain(L02_SECRET_KEY);
+    expect(serialized).not.toContain(L02_BASIC_TOKEN);
+    expect(serialized).not.toContain("12345678-1234-1234-1234-123456789abc");
+
+    const body = readTraceCreate(fetchImpl);
+    const input = body["input"] as Record<string, unknown>;
+    const output = body["output"] as Record<string, unknown>;
+    expect(String(input["query"])).not.toContain(L02_PUBLIC_KEY);
+    expect(JSON.stringify(output["guardrailViolations"])).not.toContain(
+      L02_SECRET_KEY
+    );
+    expect(String(body["sessionId"])).not.toContain(L02_SECRET_KEY);
+    expect(JSON.stringify(body["tags"])).not.toContain(L02_PUBLIC_KEY);
+
+    const payload = parsePostedBatch(fetchImpl) as {
+      batch: readonly { type: string; body: Record<string, unknown> }[];
+    };
+    const statusMessages = payload.batch
+      .filter((event) => event.type === "span-create")
+      .map((event) => String(event.body["statusMessage"] ?? ""));
+    expect(statusMessages.join(" ")).not.toContain(L02_SECRET_KEY);
+    expect(statusMessages.join(" ")).not.toContain(L02_BASIC_TOKEN);
+  });
+
+  it("L03 exports only safe violation categories on a hostile blocked run", async () => {
+    const fetchImpl = createOkFetch();
+    const exporter = createExporterWithFetch(fetchImpl);
+    const result = await invokeWithExporter({
+      exporter,
+      llmClient: createHostileCitationLlmClient(),
+      threadId: "thread_hostile_export",
+    });
+
+    expect(result.guardrailStatus).toBe("blocked");
+    expect(result.guardrailViolations.join(" ")).toContain(
+      "fake-hallucinated-doc-id"
+    );
+
+    const serialized = serializedPostedBody(fetchImpl);
+    expect(serialized).not.toContain("fake-hallucinated-doc-id");
+    expect(serialized).not.toContain("97%");
+    expect(serialized).not.toContain("Hallucinated 97%");
+
+    const output = readTraceCreate(fetchImpl)["output"] as Record<
+      string,
+      unknown
+    >;
+    const exportedViolations = output["guardrailViolations"] as readonly string[];
+    expect(exportedViolations.length).toBeGreaterThan(0);
+    expect(
+      exportedViolations.every((violation) =>
+        SAFE_VIOLATION_CATEGORIES.has(violation)
+      )
+    ).toBe(true);
+    expect(exportedViolations).toContain("hallucinated_citation");
+
+    const payload = parsePostedBatch(fetchImpl) as {
+      batch: readonly { type: string; body: Record<string, unknown> }[];
+    };
+    const guardrailSpans = payload.batch.filter(
+      (event) =>
+        event.type === "span-create" &&
+        (event.body["name"] === "output_guardrail" ||
+          event.body["name"] === "input_guardrail")
+    );
+    const blockedGuardrailMessages = guardrailSpans
+      .map((event) => event.body["statusMessage"])
+      .filter((message): message is string => typeof message === "string");
+    expect(blockedGuardrailMessages.length).toBeGreaterThan(0);
+    expect(
+      blockedGuardrailMessages.every((message) =>
+        message
+          .split(", ")
+          .every((category) => SAFE_VIOLATION_CATEGORIES.has(category))
+      )
+    ).toBe(true);
+    expect(blockedGuardrailMessages.join(" ")).not.toContain(
+      "fake-hallucinated-doc-id"
+    );
+  });
+
+  it("L03 maps free-text violations to stable category tokens", () => {
+    expect(
+      categorizeGuardrailViolation(
+        "Hallucinated citations detected: fake-hallucinated-doc-id"
+      )
+    ).toBe("hallucinated_citation");
+    expect(
+      categorizeGuardrailViolation("Ungrounded numeric claims: 97%")
+    ).toBe("ungrounded_numeric");
+    expect(
+      categorizeGuardrailViolation("PII or secrets detected in diagnosis output")
+    ).toBe("pii_or_secret");
+    expect(
+      categorizeGuardrailViolation(
+        "Prompt injection attempt blocked: query contains forbidden override patterns"
+      )
+    ).toBe("prompt_injection");
+    expect(
+      categorizeGuardrailViolation(
+        "Cross-tenant query blocked: projectId 'proj_b' does not match session 'proj_a'"
+      )
+    ).toBe("tenant_mismatch");
+    expect(categorizeGuardrailViolation("Step limit exceeded: 8 >= 8")).toBe(
+      "step_limit"
+    );
+    expect(
+      categorizeGuardrailViolation("Invalid diagnosis schema: required")
+    ).toBe("schema_invalid");
+    expect(categorizeGuardrailViolation("something else")).toBe(
+      "guardrail_violation"
+    );
+  });
+
+  it("L06 exports distinct tenant-scoped sessionIds for a reused threadId", async () => {
+    const fetchA = createOkFetch();
+    const fetchB = createOkFetch();
+    await createExporterWithFetch(fetchA).exportRun(
+      createBaseState({
+        sessionProjectId: "proj_A",
+        projectId: "proj_A",
+        threadId: "same",
+      })
+    );
+    await createExporterWithFetch(fetchB).exportRun(
+      createBaseState({
+        sessionProjectId: "proj_B",
+        projectId: "proj_B",
+        threadId: "same",
+      })
+    );
+
+    expect(readTraceCreate(fetchA)["sessionId"]).toBe("proj_A:same");
+    expect(readTraceCreate(fetchB)["sessionId"]).toBe("proj_B:same");
+  });
+
+  it("L05 resolves exportRun when fetchImpl ignores AbortSignal and never settles", async () => {
+    const fetchImpl = vi.fn().mockImplementation(
+      () =>
+        new Promise(() => {
+          return;
+        })
+    );
+    const exporter = createExporterWithFetch(fetchImpl, { timeoutMs: 40 });
+    const startedAt = Date.now();
+    const result = await exporter.exportRun(createBaseState());
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(result.exported).toBe(false);
+    if (result.exported) {
+      throw new Error("expected export failure");
+    }
+    expect(result.reason.length).toBeGreaterThan(0);
+    expect(elapsedMs).toBeLessThan(1000);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 });
