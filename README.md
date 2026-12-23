@@ -104,7 +104,7 @@ LANGFUSE_BASE_URL=https://cloud.langfuse.com
 
 When enabled, Foggy posts a post-guardrail run summary after `format_a2ui_cards`. The exporter uses Node `fetch` against `POST ${origin}/api/public/ingestion` with HTTP Basic Auth. `LANGFUSE_BASE_URL` is checked with the same SSRF-safe HTTPS validator used for telemetry (`validateHttpsUrl`). Explicit `createLangfuseExporter` calls throw on unsafe, non-HTTPS, or private-IP URLs. Env auto-wiring degrades to a no-op when the URL is invalid, so `npm run demo` and `npm run eval` keep running.
 
-Only redacted data leaves the process. The exporter runs `redactSecrets` plus email, IP, and URL masking before ingestion. If `guardrailStatus` is not `passed`, exported `diagnosis` is `null`. Fetch errors, timeouts, and non-2xx responses are swallowed so an investigation run still returns its normal state. `LANGFUSE_SECRET_KEY` and `Authorization` headers are never written to traces, errors, or return values.
+Only redacted data leaves the process. The exporter runs a unified telemetry redactor over every exported string and object key, including Langfuse keys, Basic Auth material, configured credentials, emails, IPs, and URLs. Caller-supplied `input.trace` is stripped before `graph.invoke`. `sessionId` is tenant-scoped as `${sessionProjectId}:${threadId}`. If `guardrailStatus` is not `passed`, exported `diagnosis` is `null` and `guardrailViolations` are safe category tokens only. Fetch errors, timeouts, and non-2xx responses are swallowed so an investigation run still returns its normal state. `LANGFUSE_SECRET_KEY` and `Authorization` headers are never written to traces, errors, or return values.
 
 ## Project Structure
 
